@@ -17,6 +17,7 @@ mod route;
 mod sch;
 mod search;
 mod sexpr;
+mod sheet;
 mod symbol;
 mod verify;
 
@@ -51,6 +52,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "sch_read", about: "All parts, pins and nets of the schematic", project: true, changes: false, fields: &[] },
     Tool { name: "part_search", about: "Find parts to buy: JLCPCB/LCSC, and Mouser and DigiKey when their keys are set. Tells stock, price, package, datasheet", project: false, changes: false, fields: &[("query", "string", true, "Words that must all be there, such as '100nF 0402 X7R' or 'RP2040'"), ("limit", "number", false, "For each shop, default 10"), ("basic", "boolean", false, "Only parts of JLCPCB without a loading fee")] },
     Tool { name: "part_show", about: "All about one LCSC part: stock now, prices, datasheet, pins and pads of its drawing", project: false, changes: false, fields: &[PART] },
+    Tool { name: "sheet_read", about: "The text of a datasheet: search it with 'find', or read 'pages'; without both the first lines of each page", project: false, changes: false, fields: &[("source", "string", true, "LCSC number, address or file of a PDF"), ("find", "string", false, "Words that stand in one line"), ("pages", "string", false, "Such as 3-5,9; at most 8 pages of text"), ("around", "number", false, "Lines beside each found line, default 2")] },
     Tool { name: "parts_update", about: "Load the part list of JLCPCB again, about 500 MB", project: false, changes: false, fields: &[] },
     Tool { name: "part_add", about: "Bring a part into the project: symbol, footprint, 3D body, order number. KiCad's own drawings first, compared pin by pin and pad by pad with EasyEDA's; else EasyEDA's", project: true, changes: true, fields: &[PART, ("symbol", "string", false, "Take this symbol"), ("footprint", "string", false, "Take this footprint"), ("model", "string", false, "made (default): a simple 3D body; shop: the one of EasyEDA. Only when KiCad has no footprint"), ("height", "number", false, "Height of the part in mm, for the made body")] },
     Tool { name: "part_check", about: "Compare a part of the project with what you read in its datasheet, and note the result", project: true, changes: true, fields: &[PART, ("pins", "objects", false, "[{\"number\": \"1\", \"name\": \"VCC\"}, ...]"), ("numbers", "object", false, "The land pattern, as for footprint_make"), ("page", "string", false, "Where it stands in the datasheet")] },
@@ -274,6 +276,7 @@ fn call(name: &str, input: Value) -> Res<Value> {
         return match name {
             "part_search" => parts::search(&a.need("query"), limit, a.flag("basic")),
             "part_show" => parts::show(&a.need("part")),
+            "sheet_read" => sheet::read(&a.need("source"), a.text("find").as_deref(), a.text("pages").as_deref(), a.number("around").unwrap_or(2.0).clamp(0.0, 40.0) as usize),
             "parts_update" => parts::update(),
             "footprint_families" => Ok(json!(foot::FAMILIES)),
             "symbol_search" => Ok(library::search_symbols(&a.need("query"), limit)?.into_iter().map(|(id, about)| json!({ "symbol": id, "about": about })).collect()),

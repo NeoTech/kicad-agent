@@ -385,6 +385,7 @@ pub fn outline(project: &Project, at: P, width: f64, height: f64, radius: f64) -
         return Err("width and height: 1 to 1000 mm; radius: at most half of the shorter side".into());
     }
     let mut board = project.load("kicad_pcb")?;
+    let before = Rect::around(edge(&board).iter().map(|e| e.0));
     board.items_mut().retain(|n| !(n.head().starts_with("gr_") && n.value("layer") == "Edge.Cuts"));
     let end = at + p(width, height);
     let line = |board: &mut Node, a: P, b: P| {
@@ -411,10 +412,27 @@ pub fn outline(project: &Project, at: P, width: f64, height: f64, radius: f64) -
             )));
         }
     }
+    if let Some(old) = before {
+        areas_follow(&mut board, old, Rect { a: at, b: end });
+    }
     project.save("kicad_pcb", &board)?;
     let edge = edge(&board);
     let out: Vec<&str> = board.all("footprint").filter(|f| !fits(&edge, courtyard(f))).map(|f| f.property("Reference")).collect();
     Ok(json!({ "outline": [[at.x, at.y], [end.x, end.y]], "parts_outside": out }))
+}
+
+/// A copper area over the whole old board covers the whole new one.
+fn areas_follow(board: &mut Node, old: Rect, new: Rect) {
+    let points: String = new.corners().iter().map(|c| format!("(xy {} {})", num(c.x), num(c.y))).collect();
+    for zone in board.items_mut().iter_mut().filter(|n| n.is("zone")) {
+        let now = zone.get("polygon").and_then(|q| q.get("pts")).and_then(|q| Rect::around(q.all("xy").map(|c| p(c.num(1), c.num(2)))));
+        if now.is_some_and(|r| (r.a - old.a).len() < 1e-3 && (r.b - old.b).len() < 1e-3) {
+            zone.set(make(&format!("(polygon (pts {points}))")));
+            while zone.get("filled_polygon").is_some() {
+                zone.remove("filled_polygon");
+            }
+        }
+    }
 }
 
 pub fn place(project: &Project, reference: &str, at: P, angle: f64, over_edge: bool) -> Res<Value> {
@@ -689,4 +707,23 @@ pub fn rules(project: &Project, wanted: &[(&str, Option<f64>)]) -> Res<Value> {
     let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     project.write_settings(&(text + "\n"))?;
     Ok(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_area_over_the_whole_board_follows_the_outline() {
+        let rect = |a: f64, b: f64| format!("(polygon (pts (xy {a} 0) (xy {b} 0) (xy {b} 20) (xy {a} 20)))");
+        let mut board = make(&format!(
+            "(kicad_pcb (zone (net \"GND\") (layer \"B.Cu\") {} (filled_polygon (layer \"B.Cu\"))) (zone (net \"V\") (layer \"F.Cu\") {}))",
+            rect(0.0, 30.0),
+            rect(5.0, 9.0)
+        ));
+        areas_follow(&mut board, Rect { a: p(0.0, 0.0), b: p(30.0, 20.0) }, Rect { a: p(-1.0, 0.0), b: p(31.0, 20.0) });
+        let right: Vec<f64> = board.all("zone").map(|z| z.get("polygon").unwrap().get("pts").unwrap().all("xy").map(|c| c.num(1)).fold(f64::MIN, f64::max)).collect();
+        assert_eq!(right, [31.0, 9.0]);
+        assert!(board.all("zone").all(|z| z.get("filled_polygon").is_none()));
+    }
 }

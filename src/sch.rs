@@ -723,6 +723,20 @@ fn goes_down(net: &str) -> bool {
     ["GND", "VSS", "VEE", "EARTH"].iter().any(|w| n.contains(w)) || n.starts_with('-')
 }
 
+/// Pins at the left or right of a part, 2.54 mm under each other, are one row, from top to bottom.
+fn rows<'a>(found: &[(&'a Part, &'a Pin)]) -> Vec<Vec<&'a Pin>> {
+    let mut pins: Vec<&Pin> = found.iter().map(|q| q.1).collect();
+    pins.sort_by(|a, b| (a.at.x, a.at.y).partial_cmp(&(b.at.x, b.at.y)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<Vec<&Pin>> = Vec::new();
+    for q in pins {
+        match out.last_mut() {
+            Some(row) if row.last().is_some_and(|l| q.out.x.abs() > 0.5 && (l.out - q.out).len() < 1e-6 && (q.at - l.at - p(0.0, 2.0 * GRID)).len() < 1e-6) => row.push(q),
+            _ => out.push(vec![q]),
+        }
+    }
+    out
+}
+
 pub fn power(project: &Project, net: &str, names: &[String], flag: bool) -> Res<Value> {
     if names.is_empty() {
         return Err("pins: at least one".into());
@@ -747,12 +761,21 @@ pub fn power(project: &Project, net: &str, names: &[String], flag: bool) -> Res<
     let down = goes_down(net);
     let angle = if down == id.contains("GND") || !down && id != "power:GND" { 0.0 } else { 180.0 };
     let mut flagged = !flag;
-    for (_, pin) in &found {
+    for row in rows(&found) {
+        // Pins side by side get one symbol: a wire joins them.
+        for w in row.windows(2) {
+            let (a, b) = (w[0].at + w[0].out * (2.0 * GRID), w[1].at + w[1].out * (2.0 * GRID));
+            insert_wire(&mut sheet, w[0].at, a);
+            insert_wire(&mut sheet, w[1].at, b);
+            insert_wire(&mut sheet, a, b);
+        }
+        let Some(pin) = (if down { row.last() } else { row.first() }) else { continue };
+        let start = if row.len() > 1 { pin.at + pin.out * (2.0 * GRID) } else { pin.at };
         let now = parts(&sheet)?;
-        let lines = wires(&sheet);
+        let lines: Vec<(P, P)> = wires(&sheet).into_iter().filter(|(a, b)| a.key() != start.key() && b.key() != start.key()).collect();
         let symbol = library::symbol(&id)?;
         // The nearest place beside the pin where the new symbol meets nothing.
-        let end = (2..12)
+        let end = (2..14)
             .map(|n| pin.at + pin.out * (f64::from(n) * GRID))
             .find(|end| {
                 let (_, body) = put(&symbol, 1, *end, angle, "");
@@ -761,7 +784,7 @@ pub fn power(project: &Project, net: &str, names: &[String], flag: bool) -> Res<
                     && !lines.iter().any(|(a, b)| Rect::around([*a, *b]).is_some_and(|r| r.grow(0.1).meets(space)))
             })
             .ok_or(format!("no free place for {net} beside a pin"))?;
-        insert_wire(&mut sheet, pin.at, end);
+        insert_wire(&mut sheet, start, end);
         let reference = next_reference(&now, "#PWR");
         insert_symbol(&mut sheet, project, &New { id: &id, reference: &reference, value: net, footprint: "", unit: 1, at: end, angle })?;
         if !flagged {
@@ -887,6 +910,25 @@ mod tests {
         assert_eq!(free_steps(&sheet, &[], &q), 1);
         insert_wire(&mut sheet, p(10.16 + GRID, 0.0), p(10.16 + GRID, 20.32));
         assert_eq!(free_steps(&sheet, &[], &q), 0);
+    }
+
+    #[test]
+    fn pins_under_each_other_are_one_row() {
+        let pin = |x: f64, y: f64, side: f64| Pin { number: String::new(), name: String::new(), kind: "passive".into(), at: p(x, y), out: p(side, 0.0), length: 2.54 };
+        let part = Part {
+            index: 0,
+            id: String::new(),
+            reference: "J1".into(),
+            value: String::new(),
+            footprint: String::new(),
+            unit: 1,
+            at: p(0.0, 0.0),
+            angle: 0.0,
+            pins: vec![pin(0.0, 5.08, -1.0), pin(0.0, 0.0, -1.0), pin(0.0, 2.54, -1.0), pin(0.0, 10.16, -1.0), pin(20.0, 0.0, 1.0)],
+            body: Rect { a: p(0.0, 0.0), b: p(1.0, 1.0) },
+        };
+        let found: Vec<(&Part, &Pin)> = part.pins.iter().map(|q| (&part, q)).collect();
+        assert_eq!(rows(&found).iter().map(Vec::len).collect::<Vec<_>>(), [3, 1, 1]);
     }
 
     #[test]
