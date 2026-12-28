@@ -1,4 +1,4 @@
-//! Runs `kicad-cli` of KiCad 10: a local one, or the one in the Docker image.
+//! Runs `kicad-cli` of KiCad 10: the one on this machine or in this container, else the one in the Docker image.
 
 use crate::Res;
 use crate::sexpr::{Node, parse};
@@ -7,7 +7,39 @@ use std::process::Command;
 
 const IMAGE: &str = "kicad/kicad:10.0.9";
 
-/// The program to call. `KICAD_CLI` names a local one; without it a KiCad 10 on Windows is used, else Docker.
+fn image() -> String {
+    std::env::var("KICAD_AGENT_IMAGE").unwrap_or_else(|_| IMAGE.into())
+}
+
+/// Is there a `kicad-cli` of KiCad 10 in the PATH? So it is in the container of KiCad.
+fn in_path() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| Command::new("kicad-cli").arg("version").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().starts_with("10.")))
+}
+
+/// Takes the libraries out of the image into `to`. Needed once on a machine that has only Docker.
+pub fn libraries(to: &Path) -> Res<()> {
+    let part = to.with_extension("part");
+    let _ = std::fs::remove_dir_all(&part);
+    std::fs::create_dir_all(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+    let mut c = Command::new("docker");
+    c.args(["run", "--rm", "--network", "none"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(&part).map_err(|e| e.to_string())?;
+        c.arg("--user").arg(format!("{}:{}", m.uid(), m.gid()));
+    }
+    c.arg("-v").arg(format!("{}:/out", part.display()));
+    c.args([image().as_str(), "sh", "-c", "cd /usr/share/kicad && cp -r symbols footprints template /out/"]);
+    let out = c.output().map_err(|e| format!("no KiCad 10 and no Docker here: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("the libraries did not come out of the image: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// The program to call. `KICAD_CLI` names a local one; without it KiCad 10 on Windows or in the PATH is used, else Docker.
 fn command(dir: &Path) -> Res<Command> {
     if let Some(path) = std::env::var_os("KICAD_CLI") {
         let mut c = Command::new(path);
@@ -18,6 +50,20 @@ fn command(dir: &Path) -> Res<Command> {
     if windows.is_file() {
         let mut c = Command::new(windows);
         c.current_dir(dir);
+        return Ok(c);
+    }
+    // KiCad knows its libraries only through the tables in its settings folder.
+    let (config, models) = (crate::model::cache()?.join("config"), crate::model::cache()?.join("3dmodels"));
+    std::fs::create_dir_all(config.join("10.0")).and_then(|()| std::fs::create_dir_all(&models)).map_err(|e| e.to_string())?;
+    for table in ["sym-lib-table", "fp-lib-table"] {
+        let to = config.join("10.0").join(table);
+        if !to.is_file() {
+            std::fs::copy(crate::library::share()?.join("template").join(table), &to).map_err(|e| format!("{table}: {e}"))?;
+        }
+    }
+    if in_path() {
+        let mut c = Command::new("kicad-cli");
+        c.current_dir(dir).env("KICAD_CONFIG_HOME", &config).env("KICAD10_3DMODEL_DIR", &models);
         return Ok(c);
     }
     let mut c = Command::new("docker");
@@ -31,20 +77,10 @@ fn command(dir: &Path) -> Res<Command> {
     // The project keeps its own path in the box, so that the reports name real files.
     c.arg("-v").arg(format!("{0}:{0}", dir.display()));
     c.arg("-w").arg(dir);
-    // KiCad knows its libraries only through the tables in its settings folder.
-    let (config, models) = (crate::model::cache()?.join("config"), crate::model::cache()?.join("3dmodels"));
-    std::fs::create_dir_all(config.join("10.0")).and_then(|()| std::fs::create_dir_all(&models)).map_err(|e| e.to_string())?;
-    for table in ["sym-lib-table", "fp-lib-table"] {
-        let to = config.join("10.0").join(table);
-        if !to.is_file() {
-            std::fs::copy(crate::library::share()?.join("template").join(table), &to).map_err(|e| format!("{table}: {e}"))?;
-        }
-    }
     c.args(["-e", "KICAD_CONFIG_HOME=/config", "-e", "KICAD10_3DMODEL_DIR=/models"]);
     c.arg("-v").arg(format!("{}:/config", config.display()));
     c.arg("-v").arg(format!("{}:/models:ro", models.display()));
-    let image = std::env::var("KICAD_AGENT_IMAGE").unwrap_or_else(|_| IMAGE.into());
-    c.args([image.as_str(), "kicad-cli"]);
+    c.args([image().as_str(), "kicad-cli"]);
     Ok(c)
 }
 

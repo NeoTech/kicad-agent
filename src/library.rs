@@ -80,10 +80,12 @@ pub fn share() -> Res<PathBuf> {
     }
     places.push(r"C:\Program Files\KiCad\10.0\share\kicad".into());
     places.push("/usr/share/kicad".into());
-    places
-        .into_iter()
-        .find(|d| d.join("symbols").is_dir() && d.join("footprints").is_dir())
-        .ok_or("no KiCad 10 libraries found; set KICAD_AGENT_SHARE to the share/kicad folder".into())
+    if let Some(dir) = places.into_iter().find(|d| d.join("symbols").is_dir() && d.join("footprints").is_dir()) {
+        return Ok(dir);
+    }
+    let dir = crate::model::cache()?.join("share-10.0.9");
+    crate::kicad::libraries(&dir).map_err(|e| format!("no KiCad 10 libraries: {e}; set KICAD_AGENT_SHARE to a share/kicad folder"))?;
+    Ok(dir)
 }
 
 fn split(id: &str) -> Res<(&str, &str)> {

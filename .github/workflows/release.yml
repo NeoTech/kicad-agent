@@ -1,0 +1,85 @@
+# A tag vX.Y.Z on main builds the program for Linux, tries it in the container of KiCad, and makes the release on GitHub.
+# Started by hand ("Run workflow") it only builds and tests.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # musl: one file that needs no library, so it runs on each Linux and in each container.
+  TARGET: x86_64-unknown-linux-musl
+  FILE: kicad-agent-linux-x86_64
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag, the version and main belong together
+        if: github.event_name == 'push'
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Rust
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy musl-tools
+          rustup toolchain install stable --profile minimal && rustup default stable && rustup target add "$TARGET"
+      - run: cargo test --locked --release --target "$TARGET"
+      - run: cargo build --locked --release --target "$TARGET"
+      - name: Try the program that goes out
+        run: |
+          mkdir release
+          cp "target/$TARGET/release/kicad-agent" "release/$FILE"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          "release/$FILE" --version | grep -qx "kicad-agent $version"
+          file "release/$FILE" | grep -E 'static(ally|-pie) linked'
+      - name: Inside the container of KiCad
+        run: |
+          docker build -q -t kicad-agent --build-arg "FILE=release/$FILE" .
+          docker run --rm --network none kicad-agent symbol_search '{"query":"resistor"}' | grep '"ok":true'
+          docker run --rm --network none --entrypoint sh kicad-agent -c '
+            mkdir /tmp/board && cd /tmp/board &&
+            kicad-agent project_new "{\"dir\":\"/tmp/board\",\"name\":\"board\"}" &&
+            kicad-agent sch_check "{\"project\":\"/tmp/board\"}"' | tee out.txt
+          [ "$(grep -c '"ok":true' out.txt)" = 2 ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-x86_64
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release
+          merge-multiple: true
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v v="## ${TAG#v}" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
+          grep -q . notes.md
+          cd release
+          sha256sum kicad-agent-* | tee SHA256SUMS
+          gh release create "$TAG" --verify-tag --title "kicad-agent ${TAG#v}" --notes-file ../notes.md ./*

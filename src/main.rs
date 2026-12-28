@@ -369,6 +369,10 @@ fn call(name: &str, input: Value) -> Res<Value> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("kicad-agent {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
         None | Some("help" | "--help" | "-h") => {
             println!("kicad-agent {}: KiCad 10 for agents\n\n  kicad-agent tools            all calls with their fields, as JSON\n  kicad-agent NAME '{{...}}'     run one call\n  kicad-agent NAME -           the same, JSON from standard input\n", env!("CARGO_PKG_VERSION"));
             for t in TOOLS {
