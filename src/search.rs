@@ -11,11 +11,12 @@ pub fn way(
     rest: impl Fn(usize) -> u32,
     mut near: impl FnMut(usize, &mut Vec<(usize, u32)>),
 ) -> Option<Vec<usize>> {
-    let mut cost = vec![u32::MAX; states];
-    let mut from = vec![u32::MAX; states];
+    // One more than the value; 0 is "not seen". Memory of zeros is only taken where the way comes.
+    let mut cost = vec![0u32; states];
+    let mut from = vec![0u32; states];
     let mut open = BinaryHeap::new();
     for &s in starts {
-        cost[s] = 0;
+        cost[s] = 1;
         open.push(Reverse((rest(s), s)));
     }
     let mut next = Vec::new();
@@ -23,24 +24,24 @@ pub fn way(
         if is_goal(s) {
             let mut path = vec![s];
             let mut at = s;
-            while from[at] != u32::MAX {
-                at = from[at] as usize;
+            while from[at] != 0 {
+                at = from[at] as usize - 1;
                 path.push(at);
             }
             path.reverse();
             return Some(path);
         }
-        if sum > cost[s].saturating_add(rest(s)) {
+        if sum > (cost[s] - 1).saturating_add(rest(s)) {
             continue;
         }
         next.clear();
         near(s, &mut next);
         for &(n, c) in &next {
             let c = cost[s] + c;
-            if c < cost[n] {
+            if cost[n] == 0 || c < cost[n] {
                 cost[n] = c;
-                from[n] = s as u32;
-                open.push(Reverse((c + rest(n), n)));
+                from[n] = s as u32 + 1;
+                open.push(Reverse((c - 1 + rest(n), n)));
             }
         }
     }

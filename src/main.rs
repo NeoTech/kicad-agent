@@ -63,6 +63,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "sch_add", about: "Add a part. Without 'at' it gets a free place", project: true, changes: true, fields: &[("part", "string", false, "LCSC number, such as C2040: brings symbol, footprint and order number"), ("symbol", "string", false, "LIBRARY:NAME; needed without 'part'"), ("ref", "string", false, "Default: the next free one"), ("value", "string", false, "Such as 330"), ("footprint", "string", false, "LIBRARY:NAME; its pads are compared with the pins"), ("at", "point", false, "[x, y] on the sheet in mm, Y down"), ("angle", "number", false, "0, 90, 180 or 270"), ("unit", "number", false, "For symbols with several units")] },
     Tool { name: "sch_connect", about: "Connect pins with a wire or labels. KiCad's netlist must then have exactly the wanted net, else nothing changes", project: true, changes: true, fields: &[("pins", "strings", true, "Such as [\"R1.2\", \"D1.A\"], by number or name"), ("net", "string", false, "Name for the net"), ("style", "string", false, "auto (default), wire or label")] },
     Tool { name: "sch_power", about: "Connect pins to a power net with power symbols", project: true, changes: true, fields: &[("net", "string", true, "Such as GND or +5V"), ("pins", "strings", true, "The pins"), ("source", "boolean", false, "true when the power comes in from outside at the first pin, such as a connector: adds a PWR_FLAG")] },
+    Tool { name: "sch_source", about: "Tell KiCad that a net with a label gets its power from outside, such as from a terminal", project: true, changes: true, fields: &[("net", "string", true, "Name of the net")] },
     Tool { name: "sch_no_connect", about: "Mark pins that stay open", project: true, changes: true, fields: &[("pins", "strings", true, "The pins")] },
     Tool { name: "sch_set", about: "Change value, footprint or other fields of a part", project: true, changes: true, fields: &[REF, ("fields", "object", true, "Such as {\"value\": \"1k\"}")] },
     Tool { name: "sch_remove", about: "Remove a part and the wires that only it used", project: true, changes: true, fields: &[REF] },
@@ -73,8 +74,12 @@ const TOOLS: &[Tool] = &[
     Tool { name: "pcb_place", about: "Move a part. Refused when it meets another part or the edge. Tracks of its nets go away", project: true, changes: true, fields: &[REF, AT, ("angle", "number", false, "Degrees against the clock"), ("over_edge", "boolean", false, "Allow a connector to stand over the edge")] },
     Tool { name: "pcb_hole", about: "Add a mounting hole", project: true, changes: true, fields: &[AT, ("size", "string", false, "M2, M2.5, M3 (default), M4 or M5")] },
     Tool { name: "pcb_text", about: "Add a text on the front silkscreen", project: true, changes: true, fields: &[("text", "string", true, "The text"), AT, ("size", "number", false, "Height in mm, default 1")] },
-    Tool { name: "pcb_area", about: "Fill a copper layer with one net", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("layer", "string", false, "B.Cu (default) or F.Cu"), ("clearance", "number", false, "Distance to other nets, mm, default 0.3")] },
+    Tool { name: "pcb_area", about: "Fill a copper layer with one net, or only the shape 'points': for the power of a motor", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("layer", "string", false, "B.Cu (default) or F.Cu"), ("clearance", "number", false, "Distance to other nets, mm, default 0.3"), ("points", "points", false, "[[x, y], ...]: corners of a small area; default the whole board"), ("spokes", "boolean", false, "With 'points': a ground area in place of the one over the whole layer; pads join with spokes")] },
     Tool { name: "pcb_route", about: "Draw the missing tracks on two layers; lists the nets that found no way", project: true, changes: true, fields: &[("nets", "strings", false, "Default: all"), ("width", "number", false, "Track width in mm, default from the project")] },
+    Tool { name: "pcb_join", about: "Tracks between the pieces of a copper area that other tracks cut apart. The areas must be filled: run check first", project: true, changes: true, fields: &[("net", "string", true, "Such as GND")] },
+    Tool { name: "pcb_track", about: "Draw one track by hand, before pcb_route: the router goes around it. Run check afterwards", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("points", "points", true, "[[x, y], ...]: the corners of the track"), ("layer", "string", false, "B.Cu (default) or F.Cu"), ("width", "number", false, "mm, default 0.5")] },
+    Tool { name: "pcb_solid", about: "Join pads to their copper area without spokes: for power pads, or where tracks leave no room for two spokes", project: true, changes: true, fields: &[("pads", "strings", true, "Such as U5.7")] },
+    Tool { name: "pcb_stitch", about: "Vias that join the areas of one net on both sides, after routing", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("pitch", "number", false, "One via for each square of this size in mm, default 5")] },
     Tool { name: "pcb_widen", about: "Make tracks of power nets wider wherever there is room", project: true, changes: true, fields: &[("nets", "strings", true, "The nets"), ("width", "number", false, "Wanted width in mm, default 0.5")] },
     Tool { name: "pcb_rules", about: "Set clearance, track width and vias of the project; without values it shows them. Do it before routing", project: true, changes: true, fields: &[("clearance", "number", false, "mm; 0.15 for chips with 0.4 mm pitch"), ("width", "number", false, "Track width, mm"), ("via", "number", false, "Diameter, mm"), ("drill", "number", false, "Drill of the via, mm")] },
     Tool { name: "pcb_unroute", about: "Remove tracks and vias", project: true, changes: true, fields: &[("nets", "strings", false, "Default: all")] },
@@ -87,6 +92,7 @@ const TOOLS: &[Tool] = &[
 fn schema(tool: &Tool) -> Value {
     let kind = |k: &str| match k {
         "point" => json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }),
+        "points" => json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } }),
         "strings" => json!({ "type": "array", "items": { "type": "string" } }),
         "objects" => json!({ "type": "array", "items": { "type": "object" } }),
         k => json!({ "type": k }),
@@ -133,6 +139,9 @@ impl Args {
                 "boolean" => v.is_boolean(),
                 "object" => v.is_object(),
                 _ if field.get("minItems").is_some() => v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_number)),
+                _ if field["items"]["type"] == "array" => v.as_array().is_some_and(|a| {
+                    a.iter().all(|q| q.as_array().is_some_and(|q| q.len() == 2 && q.iter().all(Value::is_number)))
+                }),
                 _ if field["items"]["type"] == "object" => v.as_array().is_some_and(|a| a.iter().all(Value::is_object)),
                 _ => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
             };
@@ -162,6 +171,9 @@ impl Args {
     fn point(&self, name: &str) -> Option<P> {
         let v = self.0.get(name)?;
         Some(p(v[0].as_f64()?, v[1].as_f64()?))
+    }
+    fn points(&self, name: &str) -> Vec<P> {
+        self.0.get(name).and_then(Value::as_array).into_iter().flatten().filter_map(|v| Some(p(v[0].as_f64()?, v[1].as_f64()?))).collect()
     }
     fn texts(&self, name: &str) -> Vec<String> {
         self.0.get(name).and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
@@ -319,6 +331,7 @@ fn call(name: &str, input: Value) -> Res<Value> {
         "sch_add" => sch_add(&project, &a),
         "sch_connect" => sch::connect(&project, &a.texts("pins"), a.text("net").as_deref(), a.text("style").as_deref().unwrap_or("auto")),
         "sch_power" => sch::power(&project, &a.need("net"), &a.texts("pins"), a.flag("source")),
+        "sch_source" => sch::source(&project, &a.need("net")),
         "sch_no_connect" => sch::no_connect(&project, &a.texts("pins")),
         "sch_set" => sch::set(&project, &a.need("ref"), a.0["fields"].as_object().unwrap_or(&Map::new())),
         "sch_remove" => sch::remove(&project, &a.need("ref")),
@@ -335,8 +348,12 @@ fn call(name: &str, input: Value) -> Res<Value> {
         "pcb_place" => pcb::place(&project, &a.need("ref"), at.unwrap_or(p(0.0, 0.0)), a.number("angle").unwrap_or(0.0), a.flag("over_edge")),
         "pcb_hole" => pcb::hole(&project, at.unwrap_or(p(0.0, 0.0)), a.text("size").as_deref().unwrap_or("M3")),
         "pcb_text" => pcb::text(&project, &a.need("text"), at.unwrap_or(p(0.0, 0.0)), a.number("size").unwrap_or(1.0)),
-        "pcb_area" => pcb::area(&project, &a.need("net"), a.text("layer").as_deref().unwrap_or("B.Cu"), a.number("clearance").unwrap_or(0.3)),
+        "pcb_area" => pcb::area(&project, &a.need("net"), a.text("layer").as_deref().unwrap_or("B.Cu"), a.number("clearance").unwrap_or(0.3), &a.points("points"), a.flag("spokes")),
         "pcb_route" => pcb::route(&project, &a.texts("nets"), a.number("width")),
+        "pcb_join" => pcb::join(&project, &a.need("net")),
+        "pcb_track" => pcb::track(&project, &a.need("net"), a.text("layer").as_deref().unwrap_or("B.Cu"), a.number("width").unwrap_or(0.5), &a.points("points")),
+        "pcb_solid" => pcb::solid(&project, &a.texts("pads")),
+        "pcb_stitch" => pcb::stitch(&project, &a.need("net"), a.number("pitch").unwrap_or(5.0)),
         "pcb_widen" => pcb::widen(&project, &a.texts("nets"), a.number("width").unwrap_or(0.5)),
         "pcb_rules" => pcb::rules(&project, &["clearance", "width", "via", "drill"].map(|n| (n, a.number(n)))),
         "pcb_unroute" => pcb::unroute(&project, &a.texts("nets")),

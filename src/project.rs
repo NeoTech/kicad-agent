@@ -164,6 +164,11 @@ impl Project {
 
     /// Runs one change. The old files are kept for `undo`. An error or a dry run brings them back at once.
     pub fn change(&self, what: &str, dry_run: bool, work: impl FnOnce() -> Res<Value>) -> Res<Value> {
+        // Two calls at the same time would write over each other: the second one waits.
+        io(&self.dir, std::fs::create_dir_all(self.dir.join(".kicad-agent")))?;
+        let gate = self.dir.join(".kicad-agent/lock");
+        let lock = io(&gate, std::fs::File::create(&gate))?;
+        io(&gate, lock.lock())?;
         self.refuse_when_open()?;
         let next = self
             .history()?

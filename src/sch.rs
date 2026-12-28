@@ -805,6 +805,27 @@ pub fn power(project: &Project, net: &str, names: &[String], flag: bool) -> Res<
     Ok(json!({ "net": net, "pins": group.iter().map(|(r, q)| format!("{r}.{q}")).collect::<Vec<_>>() }))
 }
 
+/// Says that a net gets its power from outside: a flag with the name of the net, at a free place.
+pub fn source(project: &Project, net: &str) -> Res<Value> {
+    let mut sheet = project.load("kicad_sch")?;
+    let all = parts(&sheet)?;
+    let before = nets(project)?;
+    let full = format!("/{}", net.trim_start_matches('/'));
+    if !before.contains_key(&full) {
+        return Err(format!("there is no net {net} with a label; a power symbol gets its flag from sch_power with 'source'"));
+    }
+    let flag = library::symbol("power:PWR_FLAG")?;
+    let at = free_place(&sheet, &all, &flag, 1, 0.0)?;
+    let reference = next_reference(&all, "#FLG");
+    insert_symbol(&mut sheet, project, &New { id: "power:PWR_FLAG", reference: &reference, value: "PWR_FLAG", footprint: "", unit: 1, at, angle: 0.0 })?;
+    let end = at + p(0.0, 2.0 * GRID);
+    insert_wire(&mut sheet, at, end);
+    insert_label(&mut sheet, full.trim_start_matches('/'), end, p(1.0, 0.0));
+    project.save("kicad_sch", &sheet)?;
+    expect(project, before.into_values().collect())?;
+    Ok(json!({ "net": full, "source": true }))
+}
+
 pub fn no_connect(project: &Project, names: &[String]) -> Res<Value> {
     let mut sheet = project.load("kicad_sch")?;
     let all = parts(&sheet)?;

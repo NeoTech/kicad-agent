@@ -97,6 +97,7 @@ struct Island {
     /// (layer, cell, exact point)
     points: Vec<(usize, usize, P)>,
     plated: bool,
+    pads: usize,
 }
 
 struct Job<'a> {
@@ -118,17 +119,10 @@ const HANDS: usize = 4;
 
 const DIRECTIONS: [(i64, i64); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
 
-pub fn route(board: &Node, only: &[String], rules: &Rules) -> Res<Done> {
+fn job<'a>(board: &Node, rules: &'a Rules) -> Res<Job<'a>> {
     let edge = pcb::edge(board);
     let r = Rect::around(edge.iter().map(|e| e.0)).ok_or("the board has no outline; use pcb_outline first")?;
     let pads: Vec<Pad> = board.all("footprint").flat_map(pcb::pads).collect();
-    let mut nets: BTreeMap<String, Vec<P>> = BTreeMap::new();
-    for q in pads.iter().filter(|q| !q.net.is_empty()) {
-        if only.is_empty() || only.contains(&q.net) {
-            nets.entry(q.net.clone()).or_default().push(q.at);
-        }
-    }
-    nets.retain(|_, q| q.len() > 1);
     let size = r.b - r.a;
     let mut step = 0.1;
     let cells = |s: f64| ((size.x / s) as usize + 1) * ((size.y / s) as usize + 1);
@@ -144,9 +138,93 @@ pub fn route(board: &Node, only: &[String], rules: &Rules) -> Res<Done> {
     let outside = (0..all).map(|c| far(c, rules.edge + rules.width / 2.0 + 0.01)).collect();
     let outside_via = (0..all).map(|c| far(c, rules.edge + rules.via / 2.0 + 0.01)).collect();
     let areas: Vec<(String, usize)> =
-        board.all("zone").map(|z| (z.value("net").to_string(), usize::from(z.value("layer") == "B.Cu"))).collect();
+        board.all("zone").filter(|z| pcb::whole(z, &edge)).map(|z| (z.value("net").to_string(), usize::from(z.value("layer") == "B.Cu"))).collect();
+    Ok(Job { grid, rules, pads, outside, outside_via, areas, stuck: Mutex::default() })
+}
+
+/// A filled piece of a copper area.
+struct Fill {
+    layer: usize,
+    edge: Vec<(P, P)>,
+}
+
+/// Tracks between the pieces of a net whose copper areas do not hang together, and how many pieces stay alone.
+pub fn join(board: &Node, net: &str, rules: &Rules) -> Res<(Done, Vec<P>)> {
+    let job = job(board, rules)?;
+    let fills: Vec<Fill> = board
+        .all("zone")
+        .filter(|z| z.value("net") == net)
+        .flat_map(|z| z.all("filled_polygon"))
+        .filter_map(|f| {
+            let q: Vec<P> = f.get("pts")?.all("xy").map(|c| p(c.num(1), c.num(2))).collect();
+            let edge = (0..q.len()).map(|i| (q[i], q[(i + 1) % q.len()])).collect();
+            Some(Fill { layer: usize::from(f.value("layer") == "B.Cu"), edge })
+        })
+        .collect();
+    if fills.is_empty() {
+        return Err(format!("the areas of {net} are not filled yet; run check first"));
+    }
+    let mut done = drawn(board);
+    let (tracks, vias) = (done.tracks.len(), done.vias.len());
+    let (track_map, via_map) = job.blocked(net, &done);
+    let n = job.grid.w * job.grid.h;
+    let free = Crowd { used: vec![0; n * 3], past: vec![0; n * 3], now: 0 };
+    let mut alone = Vec::new();
+    loop {
+        let mut islands: Vec<Island> = job.islands_with(net, &done, &fills).into_iter().filter(|i| i.pads > 0).collect();
+        islands.sort_by_key(|i| i.points.len());
+        let Some(at) = islands.iter().position(|i| !i.points.iter().any(|q| alone.contains(&q.2))) else { break };
+        if at + 1 == islands.len() {
+            break;
+        }
+        let start = islands.remove(at);
+        let new_vias: Vec<P> = done.vias[vias..].iter().map(|v| v.at).collect();
+        let before = done.tracks.len() + done.vias.len();
+        if let Some((path, first, last)) = job.way(&start, &islands, None, &track_map, &via_map, &new_vias, &free) {
+            job.draw(net, &path, first, last, &mut done);
+        }
+        if done.tracks.len() + done.vias.len() == before {
+            alone.push(start.points[0].2);
+        }
+    }
+    done.tracks.drain(..tracks);
+    done.vias.drain(..vias);
+    Ok((done, alone))
+}
+
+/// Vias of one net in each square of `pitch` mm that has none and has room: they join its areas on both sides.
+pub fn stitch(board: &Node, net: &str, pitch: f64, rules: &Rules) -> Res<Vec<Via>> {
+    let job = job(board, rules)?;
     let old = drawn(board);
-    let job = Job { grid, rules, pads, outside, outside_via, areas, stuck: Mutex::default() };
+    let (_, blocked) = job.blocked(net, &old);
+    let g = &job.grid;
+    let square = |q: P| (((q.x - g.origin.x) / pitch) as usize, ((q.y - g.origin.y) / pitch) as usize);
+    let have: Vec<_> = old.vias.iter().filter(|v| v.net == net).map(|v| square(v.at)).collect();
+    let mut best: BTreeMap<(usize, usize), (f64, P)> = BTreeMap::new();
+    for q in (0..g.w * g.h).filter(|c| !blocked[*c]).map(|c| g.at(c)) {
+        let s = square(q);
+        let middle = g.origin + p((s.0 as f64 + 0.5) * pitch, (s.1 as f64 + 0.5) * pitch);
+        let far = (q - middle).len();
+        // Not at the side of a square: the via of the next one could stand there.
+        let inside = (q.x - middle.x).abs().max((q.y - middle.y).abs()) < pitch / 2.0 - (rules.via + rules.hole_to_hole) / 2.0;
+        if inside && !have.contains(&s) && best.get(&s).is_none_or(|b| far < b.0) {
+            best.insert(s, (far, q));
+        }
+    }
+    Ok(best.into_values().map(|(_, at)| Via { net: net.into(), at, size: rules.via, drill: rules.drill }).collect())
+}
+
+pub fn route(board: &Node, only: &[String], rules: &Rules) -> Res<Done> {
+    let job = job(board, rules)?;
+    let r = Rect { a: job.grid.origin, b: job.grid.at(job.grid.w * job.grid.h - 1) };
+    let mut nets: BTreeMap<String, Vec<P>> = BTreeMap::new();
+    for q in job.pads.iter().filter(|q| !q.net.is_empty()) {
+        if only.is_empty() || only.contains(&q.net) {
+            nets.entry(q.net.clone()).or_default().push(q.at);
+        }
+    }
+    nets.retain(|_, q| q.len() > 1);
+    let old = drawn(board);
     // Short nets first; nets with a copper area last, they need least.
     let mut order: Vec<String> = nets.keys().cloned().collect();
     order.sort_by_cached_key(|n| {
@@ -440,7 +518,13 @@ impl Job<'_> {
     }
 
     fn islands(&self, net: &str, done: &Done) -> Vec<Island> {
+        self.islands_with(net, done, &[])
+    }
+
+    /// The same, where the filled copper of the areas joins too.
+    fn islands_with(&self, net: &str, done: &Done, fills: &[Fill]) -> Vec<Island> {
         enum Thing<'a> {
+            Fill(&'a Fill),
             Pad(&'a Pad),
             Track(&'a Track),
             Via(&'a Via),
@@ -448,6 +532,7 @@ impl Job<'_> {
         let mut things: Vec<Thing> = self.pads.iter().filter(|q| q.net == net).map(Thing::Pad).collect();
         things.extend(done.tracks.iter().filter(|t| t.net == net).map(Thing::Track));
         things.extend(done.vias.iter().filter(|v| v.net == net).map(Thing::Via));
+        things.extend(fills.iter().map(Thing::Fill));
         let touch = |a: &Thing, b: &Thing| match (a, b) {
             (Thing::Pad(q), Thing::Track(t)) | (Thing::Track(t), Thing::Pad(q)) => {
                 q.layers[t.layer] && [t.a, t.b].iter().any(|e| pcb::distance(*e, q.copper) < 1e-6)
@@ -458,6 +543,12 @@ impl Job<'_> {
                         || [u.a, u.b].iter().any(|e| point_to_segment(*e, t.a, t.b) < 1e-3))
             }
             (Thing::Via(v), Thing::Track(t)) | (Thing::Track(t), Thing::Via(v)) => point_to_segment(v.at, t.a, t.b) < 1e-3,
+            (Thing::Fill(f), Thing::Pad(q)) | (Thing::Pad(q), Thing::Fill(f)) => {
+                // The spokes of an area end in the pad.
+                q.layers[f.layer] && (pcb::inside(&f.edge, q.at) || f.edge.iter().any(|e| pcb::distance(e.0, q.copper) < 0.01))
+            }
+            (Thing::Fill(f), Thing::Track(t)) | (Thing::Track(t), Thing::Fill(f)) => t.layer == f.layer && [t.a, t.b].iter().any(|e| pcb::inside(&f.edge, *e)),
+            (Thing::Fill(f), Thing::Via(v)) | (Thing::Via(v), Thing::Fill(f)) => pcb::inside(&f.edge, v.at),
             // USB-C has two pins on one pad, a chip has vias in its middle pad.
             (Thing::Pad(q), Thing::Pad(o)) => (0..2).any(|l| q.layers[l] && o.layers[l]) && q.copper.meets(o.copper),
             (Thing::Via(v), Thing::Pad(q)) | (Thing::Pad(q), Thing::Via(v)) => pcb::distance(v.at, q.copper) < 1e-6,
@@ -474,7 +565,7 @@ impl Job<'_> {
         }
         let mut out: BTreeMap<usize, Island> = BTreeMap::new();
         for (thing, g) in things.iter().zip(&group) {
-            let island = out.entry(*g).or_insert(Island { points: Vec::new(), plated: false });
+            let island = out.entry(*g).or_insert(Island { points: Vec::new(), plated: false, pads: 0 });
             let mut add = |layer: usize, q: P| {
                 if let Some(c) = self.grid.near(q) {
                     island.points.push((layer, c, q));
@@ -482,6 +573,7 @@ impl Job<'_> {
             };
             match thing {
                 Thing::Pad(q) => {
+                    island.pads += 1;
                     (0..2).filter(|l| q.layers[*l]).for_each(|l| add(l, q.at));
                     island.plated |= q.layers == [true, true] && q.hole > 0.0;
                 }
@@ -489,6 +581,7 @@ impl Job<'_> {
                     let n = ((t.b - t.a).len() / self.grid.step).ceil().max(1.0);
                     (0..=n as usize).for_each(|i| add(t.layer, t.a + (t.b - t.a) * (i as f64 / n)));
                 }
+                Thing::Fill(f) => f.edge.iter().for_each(|e| add(f.layer, e.0)),
                 Thing::Via(v) => {
                     (0..2).for_each(|l| add(l, v.at));
                     island.plated = true;
@@ -562,10 +655,13 @@ impl Job<'_> {
         };
         // Tracks on the back cut its copper area apart.
         let back = [0, if self.areas.iter().any(|a| a.1 == 1) { 5 } else { 0 }];
-        let mut goal: Vec<Option<P>> = vec![None; n * 2];
+        // 0 is no goal, else one more than the place in `ends`: zeros cost no time on a large board.
+        let mut goal = vec![0u32; n * 2];
+        let mut ends = Vec::new();
         let mut bounds = Vec::new();
         for (l, c, q) in others.iter().flat_map(|i| &i.points) {
-            goal[l * n + c] = Some(*q);
+            ends.push(*q);
+            goal[l * n + c] = ends.len() as u32;
             bounds.push(g.at(*c));
         }
         let target = Rect::around(bounds);
@@ -582,7 +678,7 @@ impl Job<'_> {
         let path = search::way(
             n * 16,
             &starts,
-            |s| goal[s / 8].is_some() || area.is_some_and(|l| s / 8 / n == l),
+            |s| goal[s / 8] != 0 || area.is_some_and(|l| s / 8 / n == l),
             rest,
             |s, out| {
                 let (d, layer, c) = (s % 8, s / 8 / n, s / 8 % n);
@@ -593,7 +689,7 @@ impl Job<'_> {
                         continue;
                     }
                     if let Some(to) = near(c, *step)
-                        && (!track_map[layer][to] || goal[layer * n + to].is_some())
+                        && (!track_map[layer][to] || goal[layer * n + to] != 0)
                     {
                         let step = if k % 2 == 0 { 10 } else { 14 } + [0, 8, 24][bend];
                         out.push(((layer * n + to) * 8 + k, step + back[layer] + crowd.cost(layer * n + to)));
@@ -609,7 +705,7 @@ impl Job<'_> {
         )?;
         let cells: Vec<(usize, usize)> = path.iter().map(|s| (s / 8 / n, s / 8 % n)).collect();
         let first = start.points.iter().find(|(l, c, _)| (*l, *c) == cells[0])?.2;
-        let last = cells.last().and_then(|(l, c)| goal[l * n + c]);
+        let last = cells.last().and_then(|(l, c)| ends.get((goal[l * n + c] as usize).wrapping_sub(1)).copied());
         Some((cells, first, last))
     }
 
@@ -706,6 +802,25 @@ mod tests {
         let (tracks, _) = widen(&board, &["C".into(), "D".into()], 0.5, &rules());
         let done = Done { tracks, ..Done::default() };
         assert!(done.tracks.iter().any(|t| t.width > 0.3) && gap(&done) >= 0.2 - 1e-3, "{}", gap(&done));
+    }
+
+    #[test]
+    fn vias_that_join_two_areas_keep_away_from_other_nets() {
+        let wall = "(segment (start 10 3) (end 10 7) (width 0.5) (layer \"F.Cu\") (net \"W\"))";
+        let vias = stitch(&board(wall), "GND", 5.0, &rules()).unwrap();
+        assert_eq!(vias.len(), 8);
+        assert!(vias.iter().all(|v| point_to_segment(v.at, p(10.0, 3.0), p(10.0, 7.0)) >= 0.2 + 0.3 + 0.25 - 1e-6));
+    }
+
+    #[test]
+    fn an_area_that_a_track_cuts_apart_is_joined_around_it() {
+        let fill = |a: f64, b: f64| format!("(filled_polygon (layer \"F.Cu\") (pts (xy {a} 0.5) (xy {b} 0.5) (xy {b} 9.5) (xy {a} 9.5)))");
+        let wall = "(segment (start 6 0.1) (end 6 9.9) (width 0.5) (layer \"F.Cu\") (net \"W\"))";
+        let cut = board(&format!("{wall} (zone (net \"A\") (layer \"F.Cu\") {} {})", fill(0.5, 5.4), fill(6.6, 19.5)));
+        let (done, alone) = join(&cut, "A", &rules()).unwrap();
+        assert!(alone.is_empty() && done.vias.len() == 2, "{} {}", alone.len(), done.vias.len());
+        let whole = board(&format!("(zone (net \"A\") (layer \"F.Cu\") {})", fill(0.5, 19.5)));
+        assert!(join(&whole, "A", &rules()).unwrap().0.tracks.is_empty());
     }
 
     #[test]

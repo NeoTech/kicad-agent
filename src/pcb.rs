@@ -586,19 +586,39 @@ fn known_net(project: &Project, board: &Node, net: &str) -> Res<String> {
     Err(format!("the board has no net {net}; it has {}", all.into_iter().filter(|n| !n.starts_with("unconnected-")).collect::<Vec<_>>().join(", ")))
 }
 
-pub fn area(project: &Project, net: &str, layer: &str, clearance: f64) -> Res<Value> {
+/// Does the area cover the whole board? Then its net is joined everywhere on that layer.
+pub fn whole(zone: &Node, edge: &[(P, P)]) -> bool {
+    let Some(board) = Rect::around(edge.iter().map(|e| e.0)) else { return false };
+    let area = zone.get("polygon").and_then(|q| q.get("pts")).and_then(|q| Rect::around(q.all("xy").map(|c| p(c.num(1), c.num(2)))));
+    // Without a stated shape it is one of the tests.
+    area.is_none_or(|r| r.grow(0.01).holds(board))
+}
+
+/// Copper over the whole board, or over `corners` only: then it lies over the area of the board, which keeps its distance.
+/// With `spokes` such a shape is for ground: it takes the place of the area over the whole layer, and pads are easy to solder.
+pub fn area(project: &Project, net: &str, layer: &str, clearance: f64, corners: &[P], spokes: bool) -> Res<Value> {
+    if !corners.is_empty() && corners.len() < 3 {
+        return Err("points: three corners or more".into());
+    }
     if !["F.Cu", "B.Cu"].contains(&layer) {
         return Err("layer: F.Cu or B.Cu".into());
     }
     let mut board = project.load("kicad_pcb")?;
     let net = known_net(project, &board, net)?;
     let r = Rect::around(edge(&board).iter().map(|e| e.0)).ok_or("the board has no outline; use pcb_outline first")?;
-    if let Some(old) = board.all("zone").find(|z| z.value("layer") == layer) {
+    let edges = edge(&board);
+    if let Some(old) = board.all("zone").find(|z| corners.is_empty() && z.value("layer") == layer && whole(z, &edges)) {
         return Err(format!("{layer} has an area of {} already", old.value("net")));
     }
-    let points: String = r.corners().iter().map(|c| format!("(xy {} {})", num(c.x), num(c.y))).collect();
+    if spokes && !corners.is_empty() {
+        board.items_mut().retain(|z| !(z.is("zone") && z.value("layer") == layer && z.value("net") == net && whole(z, &edges)));
+    }
+    let shape = if corners.is_empty() { r.corners().to_vec() } else { corners.to_vec() };
+    let points: String = shape.iter().map(|c| format!("(xy {} {})", num(c.x), num(c.y))).collect();
+    // Small areas carry current: their pads join without spokes.
+    let (first, join) = if corners.is_empty() || spokes { (0, "") } else { (1 + board.all("zone").filter(|z| !whole(z, &edges)).count(), " yes") };
     insert(&mut board, make(&format!(
-        "(zone (net {}) (layer \"{layer}\") (uuid \"{}\") (hatch edge 0.5) (connect_pads (clearance {})) (min_thickness 0.2) \
+        "(zone (net {}) (layer \"{layer}\") (uuid \"{}\") (hatch edge 0.5) (priority {first}) (connect_pads{join} (clearance {})) (min_thickness 0.2) \
          (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4)) (polygon (pts {points})))",
         quote(&net), uuid(), num(clearance)
     )));
@@ -623,12 +643,7 @@ pub fn route(project: &Project, nets: &[String], width: Option<f64>) -> Res<Valu
     let rules = crate::route::Rules::read(&project.settings()?, width)?;
     let done = crate::route::route(&board, &names, &rules)?;
     done.tracks.iter().for_each(|t| insert(&mut board, segment(t)));
-    for v in &done.vias {
-        insert(&mut board, make(&format!(
-            "(via (at {} {}) (size {}) (drill {}) (layers \"F.Cu\" \"B.Cu\") (net {}) (uuid \"{}\"))",
-            num(v.at.x), num(v.at.y), num(rules.via), num(rules.drill), quote(&v.net), uuid()
-        )));
-    }
+    done.vias.iter().for_each(|v| insert(&mut board, via(&v.net, v.at, &rules)));
     project.save("kicad_pcb", &board)?;
     Ok(json!({ "segments": done.tracks.len(), "vias": done.vias.len(), "not_routed": done.failed, "no_way_between": done.stuck.iter().map(|(n, q)| json!({ "net": n, "pieces_at": q.iter().map(|q| [q.x, q.y]).collect::<Vec<_>>() })).collect::<Vec<_>>(), "complete": done.failed.is_empty() }))
 }
@@ -659,6 +674,91 @@ pub fn edge_distance(edge: &[(P, P)], q: P) -> f64 {
 }
 
 /// Makes the tracks of some nets wider wherever there is room.
+fn via(net: &str, at: P, rules: &crate::route::Rules) -> Node {
+    make(&format!(
+        "(via (at {} {}) (size {}) (drill {}) (layers \"F.Cu\" \"B.Cu\") (net {}) (uuid \"{}\"))",
+        num(at.x), num(at.y), num(rules.via), num(rules.drill), quote(net), uuid()
+    ))
+}
+
+pub fn join(project: &Project, net: &str) -> Res<Value> {
+    let mut board = project.load("kicad_pcb")?;
+    let net = known_net(project, &board, net)?;
+    let rules = crate::route::Rules::read(&project.settings()?, None)?;
+    let (done, alone) = crate::route::join(&board, &net, &rules)?;
+    done.tracks.iter().for_each(|t| insert(&mut board, segment(t)));
+    done.vias.iter().for_each(|v| insert(&mut board, via(&v.net, v.at, &rules)));
+    project.save("kicad_pcb", &board)?;
+    let alone: Vec<_> = alone.iter().map(|q| json!([q.x, q.y])).collect();
+    Ok(json!({ "net": net, "tracks": done.tracks.len(), "vias": done.vias.len(), "still_alone_at": alone }))
+}
+
+/// A track that the caller chose. The router keeps it and goes around it.
+pub fn track(project: &Project, net: &str, layer: &str, width: f64, points: &[P]) -> Res<Value> {
+    if points.len() < 2 || !(0.1..=10.0).contains(&width) || !["F.Cu", "B.Cu"].contains(&layer) {
+        return Err("a track needs two points or more, a width of 0.1 to 10 mm, and F.Cu or B.Cu".into());
+    }
+    let mut board = project.load("kicad_pcb")?;
+    let net = known_net(project, &board, net)?;
+    for w in points.windows(2) {
+        insert(&mut board, segment(&crate::route::Track { net: net.clone(), a: w[0], b: w[1], width, layer: usize::from(layer == "B.Cu") }));
+    }
+    project.save("kicad_pcb", &board)?;
+    Ok(json!({ "net": net, "layer": layer, "pieces": points.len() - 1 }))
+}
+
+pub fn solid(project: &Project, names: &[String]) -> Res<Value> {
+    let mut board = project.load("kicad_pcb")?;
+    for name in names {
+        let (reference, number) = name.split_once('.').ok_or_else(|| format!("{name}: write it as U5.7"))?;
+        let mut found = 0;
+        for f in board.items_mut().iter_mut().filter(|n| n.is("footprint") && n.property("Reference") == reference) {
+            for pad in f.items_mut().iter_mut().filter(|q| q.is("pad") && q.arg(1) == number) {
+                pad.set(make("(zone_connect 2)"));
+                found += 1;
+            }
+        }
+        if found == 0 {
+            return Err(format!("there is no pad {name}"));
+        }
+    }
+    project.save("kicad_pcb", &board)?;
+    Ok(json!({ "solid": names }))
+}
+
+pub fn stitch(project: &Project, net: &str, pitch: f64) -> Res<Value> {
+    if !(2.0..=50.0).contains(&pitch) {
+        return Err("pitch: 2 to 50 mm".into());
+    }
+    let mut board = project.load("kicad_pcb")?;
+    let net = known_net(project, &board, net)?;
+    let rules = crate::route::Rules::read(&project.settings()?, None)?;
+    let shapes = |layer: &str| -> Vec<Vec<(P, P)>> {
+        board.all("zone").filter(|z| z.value("net") == net && z.value("layer") == layer).filter_map(|z| {
+            let q: Vec<P> = z.get("polygon")?.get("pts")?.all("xy").map(|c| p(c.num(1), c.num(2))).collect();
+            Some((0..q.len()).map(|i| (q[i], q[(i + 1) % q.len()])).collect())
+        }).collect()
+    };
+    let sides = [shapes("F.Cu"), shapes("B.Cu")];
+    let in_both = |q: P| sides.iter().all(|s| s.iter().any(|edge| inside(edge, q) && edge_distance(edge, q) > rules.via / 2.0));
+    let vias: Vec<_> = crate::route::stitch(&board, &net, pitch, &rules)?.into_iter().filter(|v| in_both(v.at)).collect();
+    // A via of an earlier call that has no area on one side now, and no track, joins nothing.
+    let ends: Vec<P> = board.all("segment").filter(|s| s.value("net") == net)
+        .flat_map(|s| ["start", "end"].map(|e| s.get(e).map_or(p(0.0, 0.0), |n| p(n.num(1), n.num(2))))).collect();
+    let idle = |n: &Node| {
+        let at = p(n.at().0, n.at().1);
+        n.is("via") && n.value("net") == net && !in_both(at) && !ends.iter().any(|e| (*e - at).len() < rules.via / 2.0)
+    };
+    let before = board.items().len();
+    let kept: Vec<bool> = board.items().iter().map(|n| !idle(n)).collect();
+    let mut kept = kept.into_iter();
+    board.items_mut().retain(|_| kept.next().unwrap_or(true));
+    let removed = before - board.items().len();
+    vias.iter().for_each(|v| insert(&mut board, via(&v.net, v.at, &rules)));
+    project.save("kicad_pcb", &board)?;
+    Ok(json!({ "net": net, "vias": vias.len(), "removed": removed }))
+}
+
 pub fn widen(project: &Project, nets: &[String], width: f64) -> Res<Value> {
     if !(0.1..=10.0).contains(&width) {
         return Err("width: 0.1 to 10 mm".into());
