@@ -117,14 +117,15 @@ pub fn pictures(project: &Project) -> Res<Value> {
 
 /// The two files that JLCPCB wants for assembly. Gives the parts that have no order number.
 fn jlcpcb(project: &Project) -> Res<Vec<String>> {
-    let (sheet, board) = (project.load("kicad_sch")?, project.load("kicad_pcb")?);
+    let sheets = project.each_sheet()?.iter().map(|q| q.load("kicad_sch")).collect::<Res<Vec<Node>>>()?;
+    let board = project.load("kicad_pcb")?;
     let field = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let mut groups: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
     let mut places = String::from("Designator,Mid X,Mid Y,Layer,Rotation\n");
     let mut missing = Vec::new();
     for f in board.all("footprint") {
         let reference = f.property("Reference");
-        let Some(part) = sheet.all("symbol").find(|s| s.property("Reference") == reference) else { continue };
+        let Some(part) = sheets.iter().flat_map(|q| q.all("symbol")).find(|s| s.property("Reference") == reference) else { continue };
         if part.value("in_bom") == "no" || part.value("dnp") == "yes" {
             continue;
         }

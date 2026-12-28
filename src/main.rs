@@ -43,13 +43,14 @@ struct Tool {
 const REF: Field = ("ref", "string", true, "Name of the part, such as R1");
 const PART: Field = ("part", "string", true, "LCSC number, such as C2040");
 const AT: Field = ("at", "point", true, "[x, y] in mm, Y down");
+const SHEET: Field = ("sheet", "string", false, "Name of the subsheet to work on; default the first sheet");
 
 const TOOLS: &[Tool] = &[
     Tool { name: "symbol_search", about: "Find schematic symbols by words, the best hit first", project: false, changes: false, fields: &[("query", "string", true, "Words, such as 'LED' or 'STM32 LQFP'"), ("limit", "number", false, "Default 10")] },
     Tool { name: "symbol_show", about: "Pins and standard footprint of one symbol", project: false, changes: false, fields: &[("symbol", "string", true, "LIBRARY:NAME")] },
     Tool { name: "footprint_search", about: "Find footprints by words, the best hit first", project: false, changes: false, fields: &[("query", "string", true, "Words, such as '0805 resistor_smd'"), ("limit", "number", false, "Default 10")] },
     Tool { name: "project_new", about: "Make an empty project with schematic and two-layer board", project: false, changes: false, fields: &[("dir", "string", true, "Folder; it is made when it is missing"), ("name", "string", true, "Name of the project"), ("paper", "string", false, "Sheet of the schematic: A4 (default), A3, A2")] },
-    Tool { name: "sch_read", about: "All parts, pins and nets of the schematic", project: true, changes: false, fields: &[] },
+    Tool { name: "sch_read", about: "All parts, pins and nets of the schematic", project: true, changes: false, fields: &[SHEET] },
     Tool { name: "part_search", about: "Find parts to buy: JLCPCB/LCSC, and Mouser and DigiKey when their keys are set. Tells stock, price, package, datasheet", project: false, changes: false, fields: &[("query", "string", true, "Words that must all be there, such as '100nF 0402 X7R' or 'RP2040'"), ("limit", "number", false, "For each shop, default 10"), ("basic", "boolean", false, "Only parts of JLCPCB without a loading fee")] },
     Tool { name: "part_show", about: "All about one LCSC part: stock now, prices, datasheet, pins and pads of its drawing", project: false, changes: false, fields: &[PART] },
     Tool { name: "sheet_read", about: "The text of a datasheet: search it with 'find', or read 'pages'; without both the first lines of each page", project: false, changes: false, fields: &[("source", "string", true, "LCSC number, address or file of a PDF"), ("find", "string", false, "Words that stand in one line"), ("pages", "string", false, "Such as 3-5,9; at most 8 pages of text"), ("around", "number", false, "Lines beside each found line, default 2")] },
@@ -60,13 +61,14 @@ const TOOLS: &[Tool] = &[
     Tool { name: "footprint_copy", about: "Copy a library footprint into the project (parts:NAME), with no hole smaller than 'least_hole': small holes cost more; or with a 3D body of its own", project: true, changes: true, fields: &[("footprint", "string", true, "LIBRARY:NAME"), ("least_hole", "number", false, "mm, default 0.3"), ("name", "string", false, "Default: the same name"), ("height", "number", false, "Give it a simple 3D body of this height, mm")] },
     Tool { name: "footprint_make", about: "Draw a footprint from the numbers of a datasheet, with a 3D body when 'height' is given; it is parts:NAME", project: true, changes: true, fields: &[("name", "string", true, "Name"), ("numbers", "object", true, "Family and dimensions in mm; see footprint_families"), ("height", "number", false, "Height of the body, mm"), ("about", "string", false, "Description, with the page of the datasheet")] },
     Tool { name: "symbol_make", about: "Draw a schematic symbol from a pin list; it is parts:NAME", project: true, changes: true, fields: &[("name", "string", true, "Name"), ("pins", "objects", true, "[{\"number\", \"name\", \"type\"?, \"side\"?}, ...]"), ("letter", "string", false, "Reference letter, default U"), ("about", "string", false, "Description"), ("datasheet", "string", false, "Link")] },
-    Tool { name: "sch_add", about: "Add a part. Without 'at' it gets a free place", project: true, changes: true, fields: &[("part", "string", false, "LCSC number, such as C2040: brings symbol, footprint and order number"), ("symbol", "string", false, "LIBRARY:NAME; needed without 'part'"), ("ref", "string", false, "Default: the next free one"), ("value", "string", false, "Such as 330"), ("footprint", "string", false, "LIBRARY:NAME; its pads are compared with the pins"), ("at", "point", false, "[x, y] on the sheet in mm, Y down"), ("angle", "number", false, "0, 90, 180 or 270"), ("unit", "number", false, "For symbols with several units")] },
-    Tool { name: "sch_connect", about: "Connect pins with a wire or labels. KiCad's netlist must then have exactly the wanted net, else nothing changes", project: true, changes: true, fields: &[("pins", "strings", true, "Such as [\"R1.2\", \"D1.A\"], by number or name"), ("net", "string", false, "Name for the net"), ("style", "string", false, "auto (default), wire or label")] },
-    Tool { name: "sch_power", about: "Connect pins to a power net with power symbols", project: true, changes: true, fields: &[("net", "string", true, "Such as GND or +5V"), ("pins", "strings", true, "The pins"), ("source", "boolean", false, "true when the power comes in from outside at the first pin, such as a connector: adds a PWR_FLAG")] },
-    Tool { name: "sch_source", about: "Tell KiCad that a net with a label gets its power from outside, such as from a terminal", project: true, changes: true, fields: &[("net", "string", true, "Name of the net")] },
-    Tool { name: "sch_no_connect", about: "Mark pins that stay open", project: true, changes: true, fields: &[("pins", "strings", true, "The pins")] },
-    Tool { name: "sch_set", about: "Change value, footprint or other fields of a part", project: true, changes: true, fields: &[REF, ("fields", "object", true, "Such as {\"value\": \"1k\"}")] },
-    Tool { name: "sch_remove", about: "Remove a part and the wires that only it used", project: true, changes: true, fields: &[REF] },
+    Tool { name: "sch_sheet", about: "Add a subsheet. Give its name as 'sheet' to the other sch calls. Nets between sheets: sch_connect with style global, or sch_power", project: true, changes: true, fields: &[("name", "string", true, "Such as motor1; also the name of its file"), ("paper", "string", false, "A4 (default), A3, A2")] },
+    Tool { name: "sch_add", about: "Add a part. Without 'at' it gets a free place", project: true, changes: true, fields: &[("part", "string", false, "LCSC number, such as C2040: brings symbol, footprint and order number"), ("symbol", "string", false, "LIBRARY:NAME; needed without 'part'"), ("ref", "string", false, "Default: the next free one"), ("value", "string", false, "Such as 330"), ("footprint", "string", false, "LIBRARY:NAME; its pads are compared with the pins"), ("at", "point", false, "[x, y] on the sheet in mm, Y down"), ("angle", "number", false, "0, 90, 180 or 270"), ("unit", "number", false, "For symbols with several units"), SHEET] },
+    Tool { name: "sch_connect", about: "Connect pins with a wire or labels. KiCad's netlist must then have exactly the wanted net, else nothing changes", project: true, changes: true, fields: &[("pins", "strings", true, "Such as [\"R1.2\", \"D1.A\"], by number or name"), ("net", "string", false, "Name for the net"), ("style", "string", false, "auto (default), wire, label, or global: a label that joins all sheets"), SHEET] },
+    Tool { name: "sch_power", about: "Connect pins to a power net with power symbols", project: true, changes: true, fields: &[("net", "string", true, "Such as GND or +5V"), ("pins", "strings", true, "The pins"), ("source", "boolean", false, "true when the power comes in from outside at the first pin, such as a connector: adds a PWR_FLAG"), SHEET] },
+    Tool { name: "sch_source", about: "Tell KiCad that a net with a label gets its power from outside, such as from a terminal", project: true, changes: true, fields: &[("net", "string", true, "Name of the net"), SHEET] },
+    Tool { name: "sch_no_connect", about: "Mark pins that stay open", project: true, changes: true, fields: &[("pins", "strings", true, "The pins"), SHEET] },
+    Tool { name: "sch_set", about: "Change value, footprint or other fields of a part", project: true, changes: true, fields: &[REF, ("fields", "object", true, "Such as {\"value\": \"1k\"}"), SHEET] },
+    Tool { name: "sch_remove", about: "Remove a part and the wires that only it used", project: true, changes: true, fields: &[REF, SHEET] },
     Tool { name: "sch_check", about: "KiCad's electrical rules check", project: true, changes: false, fields: &[] },
     Tool { name: "pcb_sync", about: "Bring parts and nets of the schematic to the board; placed parts stay", project: true, changes: true, fields: &[] },
     Tool { name: "pcb_read", about: "Outline, parts, pads, nets, tracks and areas of the board", project: true, changes: false, fields: &[] },
@@ -307,7 +309,10 @@ fn call(name: &str, input: Value) -> Res<Value> {
             }
         };
     }
-    let project = Project::open(&a.need("project"))?;
+    let mut project = Project::open(&a.need("project"))?;
+    if let Some(sheet) = a.text("sheet") {
+        project.choose(&sheet)?;
+    }
     library::use_project(&project.dir);
     let at = a.point("at");
     let work = || match name {
@@ -328,6 +333,7 @@ fn call(name: &str, input: Value) -> Res<Value> {
         }
         "footprint_make" => footprint_make(&project, &a),
         "footprint_copy" => footprint_copy(&project, &a),
+        "sch_sheet" => sch::sheet(&project, &a.need("name"), a.text("paper").as_deref().unwrap_or("A4")),
         "sch_add" => sch_add(&project, &a),
         "sch_connect" => sch::connect(&project, &a.texts("pins"), a.text("net").as_deref(), a.text("style").as_deref().unwrap_or("auto")),
         "sch_power" => sch::power(&project, &a.need("net"), &a.texts("pins"), a.flag("source")),

@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 pub struct Project {
     pub dir: PathBuf,
     pub name: String,
+    /// The subsheet that the calls work on; none is the first sheet.
+    pub sheet: Option<String>,
 }
 
 const KINDS: [&str; 3] = ["kicad_pro", "kicad_sch", "kicad_pcb"];
@@ -49,14 +51,14 @@ impl Project {
         if path.extension().is_some_and(|e| e == "kicad_pro") {
             let dir = path.parent().ok_or("no folder")?.to_path_buf();
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            return Ok(Project { dir, name });
+            return Ok(Project { dir, name, sheet: None });
         }
         let mut names: Vec<String> = io(&path, std::fs::read_dir(&path))?
             .flatten()
             .filter_map(|f| f.file_name().to_string_lossy().strip_suffix(".kicad_pro").map(String::from))
             .collect();
         match names.len() {
-            1 => Ok(Project { dir: path, name: names.remove(0) }),
+            1 => Ok(Project { dir: path, name: names.remove(0), sheet: None }),
             0 => Err(format!("{} has no .kicad_pro file; make one with project_new", path.display())),
             _ => Err(format!("{} has more than one project: {}; name the .kicad_pro file", path.display(), names.join(", "))),
         }
@@ -73,7 +75,7 @@ impl Project {
         let dir = PathBuf::from(dir);
         io(&dir, std::fs::create_dir_all(&dir))?;
         let dir = io(&dir, dir.canonicalize())?;
-        let project = Project { dir, name: name.into() };
+        let project = Project { dir, name: name.into(), sheet: None };
         if KINDS.iter().any(|k| project.path(k).exists()) {
             return Err(format!("the project {name} is there already in {}", project.dir.display()));
         }
@@ -91,8 +93,42 @@ impl Project {
         self.dir.join(self.file(kind))
     }
 
+    /// The file that a change works on: for a schematic the chosen sheet.
+    fn here(&self, kind: &str) -> PathBuf {
+        match &self.sheet {
+            Some(sheet) if kind == "kicad_sch" => self.dir.join(format!("{sheet}.{kind}")),
+            _ => self.path(kind),
+        }
+    }
+
+    /// The same project with another sheet chosen.
+    pub fn on(&self, sheet: Option<&str>) -> Project {
+        Project { dir: self.dir.clone(), name: self.name.clone(), sheet: sheet.map(String::from) }
+    }
+
+    /// Names and ids of the subsheets. They stand on the first sheet, one level deep.
+    pub fn sheets(&self) -> Res<Vec<(String, String)>> {
+        let root = self.on(None).load("kicad_sch")?;
+        Ok(root.all("sheet").filter_map(|s| Some((s.property("Sheetfile").strip_suffix(".kicad_sch")?.to_string(), s.value("uuid").to_string()))).collect())
+    }
+
+    /// The project once for each sheet, the first sheet first.
+    pub fn each_sheet(&self) -> Res<Vec<Project>> {
+        Ok(std::iter::once(self.on(None)).chain(self.sheets()?.iter().map(|s| self.on(Some(&s.0)))).collect())
+    }
+
+    /// Works on this subsheet from now on.
+    pub fn choose(&mut self, sheet: &str) -> Res<()> {
+        let known: Vec<String> = self.sheets()?.into_iter().map(|s| s.0).collect();
+        if !known.iter().any(|s| s == sheet) {
+            return Err(format!("there is no sheet {sheet}; it has {known:?}. Make one with sch_sheet"));
+        }
+        self.sheet = Some(sheet.into());
+        Ok(())
+    }
+
     pub fn load(&self, kind: &str) -> Res<Node> {
-        let path = self.path(kind);
+        let path = self.here(kind);
         let node = parse(&io(&path, std::fs::read_to_string(&path))?).map_err(|e| format!("{}: {e}", path.display()))?;
         if !node.is(kind) {
             return Err(format!("{} is not a {kind} file", path.display()));
@@ -106,7 +142,7 @@ impl Project {
     }
 
     pub fn save(&self, kind: &str, node: &Node) -> Res<()> {
-        write(&self.path(kind), &node.write())
+        write(&self.here(kind), &node.write())
     }
 
     pub fn write_settings(&self, text: &str) -> Res<()> {
@@ -119,12 +155,13 @@ impl Project {
 
     /// KiCad writes `~NAME.lck` while it has a file open.
     fn refuse_when_open(&self) -> Res<()> {
-        for kind in KINDS {
-            let lock = self.dir.join(format!("~{}.lck", self.file(kind)));
+        let sheets = self.sheets().unwrap_or_default().into_iter().map(|s| format!("{}.kicad_sch", s.0));
+        for file in KINDS.map(|k| self.file(k)).into_iter().chain(sheets) {
+            let lock = self.dir.join(format!("~{file}.lck"));
             if lock.exists() {
                 return Err(format!(
                     "{} is open in KiCad (lock file {}); close it there first",
-                    self.file(kind),
+                    file,
                     lock.display()
                 ));
             }
@@ -141,10 +178,25 @@ impl Project {
     }
 
     fn restore(&self, step: &Path) -> Res<()> {
+        let now = self.sheets().unwrap_or_default();
         for kind in KINDS {
             let saved = step.join(self.file(kind));
             if saved.is_file() {
                 write(&self.path(kind), &io(&saved, std::fs::read_to_string(&saved))?)?;
+            }
+        }
+        // Subsheets: the old ones come back, a new one goes.
+        for (sheet, _) in now {
+            if !step.join(format!("{sheet}.kicad_sch")).is_file() && !self.sheets()?.iter().any(|s| s.0 == sheet) {
+                let file = self.dir.join(format!("{sheet}.kicad_sch"));
+                io(&file, std::fs::remove_file(&file))?;
+            }
+        }
+        for (sheet, _) in self.sheets()? {
+            let name = format!("{sheet}.kicad_sch");
+            let saved = step.join(&name);
+            if saved.is_file() {
+                write(&self.dir.join(&name), &io(&saved, std::fs::read_to_string(&saved))?)?;
             }
         }
         // Steps of an older version of this program say nothing about the part library.
@@ -183,6 +235,11 @@ impl Project {
             if path.is_file() {
                 io(&path, std::fs::copy(&path, step.join(self.file(kind))))?;
             }
+        }
+        for (sheet, _) in self.sheets()? {
+            let name = format!("{sheet}.kicad_sch");
+            let path = self.dir.join(&name);
+            io(&path, std::fs::copy(&path, step.join(&name)))?;
         }
         io(&step, std::fs::create_dir_all(step.join("more")))?;
         for name in MORE {

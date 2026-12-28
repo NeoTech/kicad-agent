@@ -61,6 +61,9 @@ nothing changed.
 The usual order of a board: `part_search`, `part_add`, `sch_add`, `sch_connect`, `sch_check`, then `pcb_sync`, `pcb_outline`,
 `pcb_place`, `pcb_area`, `pcb_route`, `check`, `pictures`, `export`.
 
+A large schematic goes on several sheets: make one with `sch_sheet`, and name it as `sheet` in the other `sch_` calls.
+Nets between sheets are power nets, or labels with `"style":"global"`.
+
 ## Settings
 
 All are environment variables, and none is needed.

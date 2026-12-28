@@ -126,13 +126,66 @@ pub fn nets_json(nets: &Nets) -> Value {
         .into()
 }
 
+/// How KiCad writes the name of a label of this sheet.
+fn local(project: &Project, name: &str) -> String {
+    project.sheet.as_ref().map_or(format!("/{name}"), |s| format!("/{s}/{name}"))
+}
+
+/// The parts of all other sheets, for numbers that nobody has.
+fn elsewhere(project: &Project) -> Res<Vec<Part>> {
+    let mut out = Vec::new();
+    for other in project.each_sheet()?.iter().filter(|q| q.sheet != project.sheet) {
+        out.extend(parts(&other.load("kicad_sch")?)?);
+    }
+    Ok(out)
+}
+
+/// Adds an empty subsheet, and its box on the first sheet. Nets between sheets are global labels and power symbols.
+pub fn sheet(project: &Project, name: &str, paper: &str) -> Res<Value> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+        return Err("name: use letters, digits, '-' and '_' only".into());
+    }
+    if !["A4", "A3", "A2"].contains(&paper) {
+        return Err("paper: A4, A3 or A2".into());
+    }
+    let project = project.on(None);
+    let file = project.dir.join(format!("{name}.kicad_sch"));
+    if file.exists() {
+        return Err(format!("{} is there already", file.display()));
+    }
+    let mut root = project.load("kicad_sch")?;
+    let page = root.all("sheet").count() + 2;
+    let (w, h) = (50.8, 12.7);
+    let size = Rect { a: p(0.0, 0.0), b: p(w, h) };
+    let all = parts(&root)?;
+    let at = place(&root, &all, |at| Rect { a: at + size.a - p(5.0, 5.0), b: at + size.b + p(5.0, 5.0) })?;
+    let text = |key: &str, value: &str, y: f64, side: &str| {
+        format!("(property \"{key}\" {} (at {} {} 0) (effects (font (size 1.27 1.27)) (justify left {side})))", quote(value), num(at.x), num(y))
+    };
+    let node = make(&format!(
+        "(sheet (at {} {}) (size {w} {h}) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0.1524) (type solid)) \
+         (fill (color 0 0 0 0.0000)) (uuid \"{}\") {} {} (instances (project {} (path \"/{}\" (page \"{page}\")))))",
+        num(at.x), num(at.y), uuid(), text("Sheetname", name, at.y - 0.7, "bottom"), text("Sheetfile", &format!("{name}.kicad_sch"), at.y + h + 0.6, "top"),
+        quote(&project.name), root.value("uuid")
+    ));
+    insert(&mut root, node);
+    let mut empty = empty(paper);
+    empty.remove("sheet_instances");
+    let before = nets(&project)?;
+    project.on(Some(name)).save("kicad_sch", &empty)?;
+    project.save("kicad_sch", &root)?;
+    expect(&project, groups(&before))?;
+    Ok(json!({ "sheet": name, "page": page }))
+}
+
 pub fn read(project: &Project) -> Res<Value> {
-    let sheet = project.load("kicad_sch")?;
     let nets = nets(project)?;
     let net_of: HashMap<_, _> =
         nets.iter().flat_map(|(n, pins)| pins.iter().map(move |q| (q.clone(), n.as_str()))).collect();
     let mut list = Vec::new();
-    for part in parts(&sheet)?.iter().filter(|q| !q.is_power()) {
+    let sheets = if project.sheet.is_some() { vec![project.on(project.sheet.as_deref())] } else { project.each_sheet()? };
+    for here in &sheets {
+        for part in parts(&here.load("kicad_sch")?)?.iter().filter(|q| !q.is_power()) {
         let pins: Vec<Value> = part
             .pins
             .iter()
@@ -143,9 +196,10 @@ pub fn read(project: &Project) -> Res<Value> {
             })
             .collect();
         list.push(json!({
-            "ref": part.reference, "symbol": part.id, "value": part.value, "footprint": part.footprint,
+            "ref": part.reference, "sheet": here.sheet, "symbol": part.id, "value": part.value, "footprint": part.footprint,
             "unit": part.unit, "at": [part.at.x, part.at.y], "angle": part.angle, "pins": pins,
         }));
+        }
     }
     Ok(json!({ "parts": list, "nets": nets_json(&nets) }))
 }
@@ -177,7 +231,13 @@ fn insert_symbol(sheet: &mut Node, project: &Project, new: &New) -> Res<()> {
     {
         library.items_mut().push(stored);
     }
-    let root = sheet.value("uuid").to_string();
+    let root = match &project.sheet {
+        None => sheet.value("uuid").to_string(),
+        Some(name) => {
+            let id = project.sheets()?.into_iter().find(|s| s.0 == *name).ok_or("the sheet has no box on the first sheet")?.1;
+            format!("{}/{id}", project.on(None).load("kicad_sch")?.value("uuid"))
+        }
+    };
     let flag = |name: &str| if symbol.value(name) == "no" { "no" } else { "yes" };
     let (pins, body) = put(&symbol, new.unit, new.at, new.angle, "");
     let mut node = make(&format!(
@@ -244,8 +304,8 @@ fn insert_symbol(sheet: &mut Node, project: &Project, new: &New) -> Res<()> {
     Ok(())
 }
 
-fn next_reference(parts: &[Part], prefix: &str) -> String {
-    let used = |n: &u32| parts.iter().any(|q| q.reference == format!("{prefix}{n}"));
+fn next_reference<'a>(parts: impl Iterator<Item = &'a Part> + Clone, prefix: &str) -> String {
+    let used = |n: &u32| parts.clone().any(|q| q.reference == format!("{prefix}{n}"));
     let number = (1..).find(|n| !used(n)).unwrap_or(1);
     format!("{prefix}{number}")
 }
@@ -278,10 +338,23 @@ fn paper(sheet: &Node) -> (f64, f64) {
 }
 
 fn free_place(sheet: &Node, all: &[Part], symbol: &Node, unit: u32, angle: f64) -> Res<P> {
+    place(sheet, all, |at| {
+        let (pins, body) = put(symbol, unit, at, angle, "");
+        with_room(&pins, body)
+    })
+}
+
+/// The first place in reading order where `space` meets nothing.
+fn place(sheet: &Node, all: &[Part], space: impl Fn(P) -> Rect) -> Res<P> {
+    let boxes = sheet.all("sheet").filter_map(|s| {
+        let (at, size) = (s.at(), s.get("size")?);
+        Some(Rect { a: p(at.0, at.1), b: p(at.0 + size.num(1), at.1 + size.num(2)) }.grow(5.0))
+    });
     let taken: Vec<Rect> = all
         .iter()
         .map(|q| with_room(&q.pins, q.body))
         .chain(wires(sheet).into_iter().filter_map(|(a, b)| Rect::around([a, b])))
+        .chain(boxes)
         .collect();
     let (w, h) = paper(sheet);
     // The title block is at the bottom right.
@@ -289,14 +362,13 @@ fn free_place(sheet: &Node, all: &[Part], symbol: &Node, unit: u32, angle: f64) 
     for row in 0..(h / 5.08) as u32 {
         for column in 0..(w / 5.08) as u32 {
             let at = p(25.4 + f64::from(column) * 5.08, 25.4 + f64::from(row) * 5.08);
-            let (pins, body) = put(symbol, unit, at, angle, "");
-            let b = with_room(&pins, body);
+            let b = space(at);
             if paper.holds(b) && !taken.iter().any(|t| t.meets(b)) {
                 return Ok(at);
             }
         }
     }
-    Err("no free place on the sheet; give 'at'".into())
+    Err("no free place on the sheet; give 'at', or make a subsheet with sch_sheet".into())
 }
 
 #[derive(Default)]
@@ -318,6 +390,7 @@ fn straight(angle: f64) -> Res<f64> {
 pub fn add(project: &Project, new: &Add) -> Res<Value> {
     let mut sheet = project.load("kicad_sch")?;
     let all = parts(&sheet)?;
+    let others = elsewhere(project)?;
     let symbol = library::symbol(&new.symbol)?;
     if symbol.get("power").is_some() {
         return Err("this is a power symbol; use sch_power".into());
@@ -332,12 +405,12 @@ pub fn add(project: &Project, new: &Add) -> Res<Value> {
             if r.is_empty() || r.starts_with('#') || !r.ends_with(|c: char| c.is_ascii_digit()) {
                 return Err(format!("ref '{r}': use letters and a number, such as R1"));
             }
-            if let Some(old) = all.iter().find(|q| q.reference == *r && (q.unit == unit || q.id != new.symbol)) {
+            if let Some(old) = all.iter().chain(&others).find(|q| q.reference == *r && (q.unit == unit || q.id != new.symbol)) {
                 return Err(format!("{r} is there already ({}, unit {})", old.id, old.unit));
             }
             r.clone()
         }
-        None => next_reference(&all, symbol.property("Reference")),
+        None => next_reference(all.iter().chain(&others), symbol.property("Reference")),
     };
     let footprint = match &new.footprint {
         Some(f) => {
@@ -451,6 +524,12 @@ fn insert_wire(sheet: &mut Node, a: P, b: P) {
 }
 
 fn insert_label(sheet: &mut Node, name: &str, at: P, out: P) {
+    insert_name(sheet, "label", name, at, out);
+}
+
+/// `kind`: a label for this sheet, or a global_label for all.
+fn insert_name(sheet: &mut Node, kind: &str, name: &str, at: P, out: P) {
+    let (shape, down) = if kind == "label" { ("", " bottom") } else { ("(shape bidirectional) ", "") };
     let (angle, side) = match (out.x.round() as i32, out.y.round() as i32) {
         (-1, _) => (180, "right"),
         (_, -1) => (90, "left"),
@@ -460,7 +539,7 @@ fn insert_label(sheet: &mut Node, name: &str, at: P, out: P) {
     insert(
         sheet,
         make(&format!(
-            "(label {} (at {} {} {angle}) (effects (font (size 1.27 1.27)) (justify {side} bottom)) (uuid \"{}\"))",
+            "({kind} {} {shape}(at {} {} {angle}) (effects (font (size 1.27 1.27)) (justify {side}{down})) (uuid \"{}\"))",
             quote(name),
             num(at.x),
             num(at.y),
@@ -616,8 +695,8 @@ fn net_with<'a>(nets: &'a Nets, pin: &(String, String)) -> &'a str {
 }
 
 pub fn connect(project: &Project, names: &[String], net: Option<&str>, style: &str) -> Res<Value> {
-    if !["auto", "wire", "label"].contains(&style) {
-        return Err("style: auto, wire or label".into());
+    if !["auto", "wire", "label", "global"].contains(&style) {
+        return Err("style: auto, wire, label or global".into());
     }
     if names.len() + usize::from(net.is_some()) < 2 {
         return Err("give two pins or more, or one pin and a net name".into());
@@ -635,22 +714,26 @@ pub fn connect(project: &Project, names: &[String], net: Option<&str>, style: &s
         if name.is_empty() || name.contains([' ', '/', '"']) {
             return Err("net: no spaces, no '/' and no quotes".into());
         }
-        if before.contains_key(name) {
-            return Err(format!("{name} is a power net; use sch_power to join it"));
+        if style != "global" && before.contains_key(name) {
+            return Err(format!("{name} is a net of all sheets; join it with style global, or with sch_power when it is a power net"));
         }
     }
+    // The name as KiCad writes it.
+    let full_name = |n: &str| if style == "global" { n.to_string() } else { local(project, n) };
     // Two different nets with names of their own are joined only when the caller says so with a new call per net.
     let own: BTreeSet<&str> = wanted
         .iter()
         .map(|q| net_with(&before, q))
         .filter(|n| !n.starts_with("unconnected-") && !n.starts_with("Net-") && !n.is_empty())
+        // A net of this sheet that now goes to all sheets keeps its name.
+        .filter(|n| !(style == "global" && net.is_some_and(|name| *n == local(project, name))))
         .collect();
-    let full = net.map(|n| format!("/{n}"));
+    let full = net.map(full_name);
     if own.len() > 1 || own.iter().any(|o| full.as_deref().is_some_and(|f| f != *o)) {
         return Err(format!("this would join nets that have names: {}{}", own.into_iter().collect::<Vec<_>>().join(", "), net.map(|n| format!(" and {n}")).unwrap_or_default()));
     }
     let mut ways = Vec::new();
-    if style != "label" {
+    if !["label", "global"].contains(&style) {
         let mut trial = sheet.clone();
         for i in 1..found.len() {
             let mut done: Vec<&Pin> = found[..i].iter().map(|f| f.1).collect();
@@ -678,7 +761,7 @@ pub fn connect(project: &Project, names: &[String], net: Option<&str>, style: &s
     let mut extra = Vec::new();
     if wired {
         if let Some(name) = net
-            && !before.contains_key(&format!("/{name}"))
+            && !before.contains_key(&full_name(name))
         {
             // On the longest piece of the first wire, or the name stands alone on a pin.
             let way = &ways[0];
@@ -694,21 +777,21 @@ pub fn connect(project: &Project, names: &[String], net: Option<&str>, style: &s
         let name = match net {
             Some(n) => n.to_string(),
             None => match own.iter().next() {
-                Some(o) if o.starts_with('/') => o.trim_start_matches('/').to_string(),
-                Some(o) => return Err(format!("{o} is a power net; use sch_power to join it")),
-                None => (1..).map(|n| format!("N{n}")).find(|n| !before.contains_key(&format!("/{n}"))).unwrap_or_default(),
+                Some(o) if o.starts_with(&local(project, "")) => o[local(project, "").len()..].to_string(),
+                Some(o) => return Err(format!("{o} is a net of all sheets; name it in 'net' with style global, or use sch_power")),
+                None => (1..).map(|n| format!("N{n}")).find(|n| !before.contains_key(&full_name(n))).unwrap_or_default(),
             },
         };
         for (_, pin) in &found {
             // A pin that has the name already needs no second label.
-            if net_with(&before, &ids(&[(found[0].0, pin)]).pop_first().unwrap_or_default()) == format!("/{name}") {
+            if net_with(&before, &ids(&[(found[0].0, pin)]).pop_first().unwrap_or_default()) == full_name(&name) {
                 continue;
             }
             let end = pin.at + pin.out * (f64::from(free_steps(&sheet, &all, pin)) * GRID);
             insert_wire(&mut sheet, pin.at, end);
-            insert_label(&mut sheet, &name, end, pin.out);
+            insert_name(&mut sheet, if style == "global" { "global_label" } else { "label" }, &name, end, pin.out);
         }
-        extra.push(format!("/{name}"));
+        extra.push(full_name(&name));
     }
     extra.extend(full);
     insert_dots(&mut sheet, &all);
@@ -747,6 +830,7 @@ pub fn power(project: &Project, net: &str, names: &[String], flag: bool) -> Res<
     let wanted = ids(&found);
     let found = one_each(found);
     let before = nets(project)?;
+    let others = elsewhere(project)?;
     for q in &wanted {
         let now = net_with(&before, q);
         if now == net {
@@ -785,14 +869,14 @@ pub fn power(project: &Project, net: &str, names: &[String], flag: bool) -> Res<
             })
             .ok_or(format!("no free place for {net} beside a pin"))?;
         insert_wire(&mut sheet, start, end);
-        let reference = next_reference(&now, "#PWR");
+        let reference = next_reference(now.iter().chain(&others), "#PWR");
         insert_symbol(&mut sheet, project, &New { id: &id, reference: &reference, value: net, footprint: "", unit: 1, at: end, angle })?;
         if !flagged {
             flagged = true;
             let side = if pin.out.x < -0.5 { -1.0 } else { 1.0 };
             let q = end + p(side * 8.0 * GRID, 0.0);
             insert_wire(&mut sheet, end, q);
-            let reference = next_reference(&now, "#FLG");
+            let reference = next_reference(now.iter().chain(&others), "#FLG");
             let turn = if down { 180.0 } else { 0.0 };
             insert_symbol(&mut sheet, project, &New { id: "power:PWR_FLAG", reference: &reference, value: "PWR_FLAG", footprint: "", unit: 1, at: q, angle: turn })?;
         }
@@ -810,17 +894,18 @@ pub fn source(project: &Project, net: &str) -> Res<Value> {
     let mut sheet = project.load("kicad_sch")?;
     let all = parts(&sheet)?;
     let before = nets(project)?;
-    let full = format!("/{}", net.trim_start_matches('/'));
+    let net = net.rsplit('/').next().unwrap_or(net);
+    let (full, kind) = if before.contains_key(&local(project, net)) { (local(project, net), "label") } else { (net.to_string(), "global_label") };
     if !before.contains_key(&full) {
         return Err(format!("there is no net {net} with a label; a power symbol gets its flag from sch_power with 'source'"));
     }
     let flag = library::symbol("power:PWR_FLAG")?;
     let at = free_place(&sheet, &all, &flag, 1, 0.0)?;
-    let reference = next_reference(&all, "#FLG");
+    let reference = next_reference(all.iter().chain(&elsewhere(project)?), "#FLG");
     insert_symbol(&mut sheet, project, &New { id: "power:PWR_FLAG", reference: &reference, value: "PWR_FLAG", footprint: "", unit: 1, at, angle: 0.0 })?;
     let end = at + p(0.0, 2.0 * GRID);
     insert_wire(&mut sheet, at, end);
-    insert_label(&mut sheet, full.trim_start_matches('/'), end, p(1.0, 0.0));
+    insert_name(&mut sheet, kind, net, end, p(1.0, 0.0));
     project.save("kicad_sch", &sheet)?;
     expect(project, before.into_values().collect())?;
     Ok(json!({ "net": full, "source": true }))
