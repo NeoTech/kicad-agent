@@ -42,6 +42,7 @@ jobs:
           cp "target/$TARGET/release/kicad-agent" "release/$FILE"
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
           "release/$FILE" --version | grep -qx "kicad-agent $version"
+          "release/$FILE" self-update --check | tee update.txt || grep -q "no release" update.txt
           file "release/$FILE" | grep -E 'static(ally|-pie) linked'
       - name: Inside the container of KiCad
         run: |

@@ -12,6 +12,7 @@ description = "KiCad 10 for agents: JSON in, JSON out"
 pdf-extract = "0.12"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }

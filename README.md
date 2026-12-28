@@ -26,6 +26,9 @@ Linux on x86-64. Take `kicad-agent-linux-x86_64` from the
 cargo install --git https://github.com/NeoTech/kicad-agent
 ```
 
+Later, `kicad-agent self-update` puts the newest release in the place of the program. It compares the checksum and starts the new
+program once before it changes anything.
+
 It needs KiCad 10, in one of three ways:
 
 | Where | What it does |
@@ -40,6 +43,7 @@ It needs KiCad 10, in one of three ways:
 kicad-agent help                 # all calls in one list
 kicad-agent tools                # the same with all fields, as JSON schemas for an agent
 kicad-agent NAME '{"...": ...}'  # run one call
+kicad-agent self-update          # install the newest release; --check only looks for one
 ```
 
 An LED with a resistor:

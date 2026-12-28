@@ -19,6 +19,7 @@ mod search;
 mod sexpr;
 mod sheet;
 mod symbol;
+mod update;
 mod verify;
 
 use geo::{P, p};
@@ -380,12 +381,17 @@ fn main() {
             return;
         }
         None | Some("help" | "--help" | "-h") => {
-            println!("kicad-agent {}: KiCad 10 for agents\n\n  kicad-agent tools            all calls with their fields, as JSON\n  kicad-agent NAME '{{...}}'     run one call\n  kicad-agent NAME -           the same, JSON from standard input\n", env!("CARGO_PKG_VERSION"));
+            println!("kicad-agent {}: KiCad 10 for agents\n\n  kicad-agent tools            all calls with their fields, as JSON\n  kicad-agent NAME '{{...}}'     run one call\n  kicad-agent NAME -           the same, JSON from standard input\n  kicad-agent self-update      install the newest release; --check only looks for one\n", env!("CARGO_PKG_VERSION"));
             for t in TOOLS {
                 println!("  {:<17} {}", t.name, t.about);
             }
             return;
         }
+        Some("self-update") => match args.get(1).map(String::as_str) {
+            None => update::update(false),
+            Some("--check") => update::update(true),
+            Some(_) => Err("self-update takes only --check".into()),
+        },
         Some("tools") => Ok(TOOLS.iter().map(schema).collect()),
         Some(name) => {
             let mut text = args.get(1).cloned().unwrap_or_else(|| "{}".into());

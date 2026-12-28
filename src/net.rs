@@ -59,3 +59,9 @@ pub fn file(url: &str, to: &Path) -> Res<()> {
 pub fn escape(text: &str) -> String {
     text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
+
+/// The address where this one ends after all redirects.
+pub fn leads_to(url: &str) -> Res<String> {
+    use ureq::ResponseExt;
+    Ok(agent(30).get(url).call().map_err(|e| fault(url, e))?.get_uri().to_string())
+}
