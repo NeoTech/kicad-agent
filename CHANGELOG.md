@@ -1,5 +1,17 @@
 # Changes
 
+## 0.3.0
+
+New:
+
+- `body_make` draws the 3D body of parts on the board again, with the real height and a kind that looks like the part: plug-in and screw terminals, stacking and plain sockets,
+  USB-C, USB-A, HDMI, VGA, network socket, button, DIP switch, slide switch, potentiometer, electrolytic capacitor, diode with its band.
+- New parts get these bodies when the name of their footprint is clear.
+
+Better:
+
+- Bodies are real hollow solids, drawn from the drawings of makers. So an exported stack of boards can be checked for collisions in a CAD program.
+
 ## 0.2.0
 
 New:

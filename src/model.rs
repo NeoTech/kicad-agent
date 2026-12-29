@@ -26,13 +26,18 @@ fn program() -> Res<PathBuf> {
     found.pop().ok_or(format!("solidcraft-cli is not in {}; load a release of tangency-labs/solidcraft there or set SOLIDCRAFT_CLI", dir.display()))
 }
 
-struct Script {
+#[derive(Default)]
+pub struct Script {
     commands: Vec<Value>,
     colors: Vec<(String, Vec<String>)>,
     bodies: usize,
 }
 
 impl Script {
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.bodies
+    }
     fn body(&mut self, command: &str, params: Value, color: &str) {
         self.commands.push(json!({ "command": command, "params": params }));
         self.bodies += 1;
@@ -43,26 +48,67 @@ impl Script {
         }
     }
     /// A box from corner to corner; Y up, as in the model.
-    fn block(&mut self, a: [f64; 3], b: [f64; 3], color: &str) {
+    pub fn block(&mut self, a: [f64; 3], b: [f64; 3], color: &str) {
         let r = |v: f64| (v * 1e4).round() / 1e4;
         let (l, w, h) = (r(b[0] - a[0]), r(b[1] - a[1]), r(b[2] - a[2]));
-        if l > 0.01 && w > 0.01 && h > 0.01 {
+        if l > 0.005 && w > 0.005 && h > 0.005 {
             self.body("solid.box", json!({ "length": l, "width": w, "height": h, "corner": [r(a[0]), r(a[1]), r(a[2])], "operation": "new_body" }), color);
         }
     }
     fn round(&mut self, x: f64, y: f64, z: f64, diameter: f64, height: f64, color: &str) {
-        self.body("solid.cylinder", json!({ "diameter": diameter, "height": height, "base": [x, y, z], "operation": "new_body" }), color);
+        self.rod([x, y, z], "Z", diameter, height, color);
+    }
+    /// A cylinder from the middle of its first face along `axis`: X, Y or Z.
+    pub fn rod(&mut self, base: [f64; 3], axis: &str, diameter: f64, length: f64, color: &str) {
+        let r = |v: f64| (v * 1e4).round() / 1e4;
+        let base = base.map(r);
+        self.body("solid.cylinder", json!({ "diameter": r(diameter), "height": r(length), "base": base, "axis": axis, "operation": "new_body" }), color);
+    }
+    /// Takes material away from the body that was made last.
+    fn cut(&mut self, command: &str, mut params: Value) {
+        params["operation"] = json!("cut");
+        params["targets"] = json!([format!("Body{}", self.bodies)]);
+        self.commands.push(json!({ "command": command, "params": params }));
+    }
+    pub fn cut_block(&mut self, a: [f64; 3], b: [f64; 3]) {
+        let r = |v: f64| (v * 1e4).round() / 1e4;
+        self.cut("solid.box", json!({ "length": r(b[0] - a[0]), "width": r(b[1] - a[1]), "height": r(b[2] - a[2]), "corner": a.map(r) }));
+    }
+    pub fn cut_rod(&mut self, base: [f64; 3], axis: &str, diameter: f64, length: f64) {
+        let r = |v: f64| (v * 1e4).round() / 1e4;
+        self.cut("solid.cylinder", json!({ "diameter": r(diameter), "height": r(length), "base": base.map(r), "axis": axis }));
+    }
+    /// The profile `points` (x, z) on the plane at `y`, for an extrusion towards the front.
+    fn profile(&mut self, points: &[[f64; 2]], y: f64) {
+        let r = |v: f64| (v * 1e4).round() / 1e4;
+        let mut line: Vec<[f64; 2]> = points.iter().map(|q| q.map(r)).collect();
+        line.push(line[0]);
+        self.commands.push(json!({ "command": "sketch.create", "params": { "plane": { "origin": [0, r(y), 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1] } } }));
+        self.commands.push(json!({ "command": "sketch.line", "params": { "points": line } }));
+        self.commands.push(json!({ "command": "sketch.finish", "params": {} }));
+    }
+    /// A solid with the profile `points` (x, z) from `front` to `back`.
+    pub fn prism(&mut self, points: &[[f64; 2]], front: f64, back: f64, color: &str) {
+        self.profile(points, back);
+        self.body("solid.extrude", json!({ "distance": back - front, "operation": "new_body" }), color);
+    }
+    pub fn cut_prism(&mut self, points: &[[f64; 2]], front: f64, back: f64) {
+        self.profile(points, back);
+        self.cut("solid.extrude", json!({ "distance": back - front }));
     }
 }
 
-const BLACK: &str = "#26282b";
-const METAL: &str = "#c8c8c8";
-const GOLD: &str = "#d4b04a";
+pub const BLACK: &str = "#26282b";
+pub const METAL: &str = "#c8c8c8";
+pub const GOLD: &str = "#d4b04a";
 const MARK: &str = "#9a9a9a";
 const BROWN: &str = "#b08a5b";
 
 /// The kind of body, from what the caller says or from the pads.
 pub fn guess(foot: &Foot) -> &'static str {
+    if let Some(kind) = crate::shapes::guess(&foot.name) {
+        return kind;
+    }
     let name = foot.name.to_uppercase();
     let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
     if foot.tags == "header" || has(&["HDR", "HEADER"]) {
@@ -76,7 +122,7 @@ pub fn guess(foot: &Foot) -> &'static str {
     }
 }
 
-/// Makes a simple body for the footprint: right in size and place, plain in its looks.
+/// Makes a body for the footprint: right in size and place, simple in its looks.
 pub fn make(foot: &Foot, kind: &str, height: f64, to: &Path) -> Res<()> {
     if !(0.05..=100.0).contains(&height) {
         return Err("'height' must be the height of the part in mm".into());
@@ -84,7 +130,9 @@ pub fn make(foot: &Foot, kind: &str, height: f64, to: &Path) -> Res<()> {
     let mut s = Script { commands: Vec::new(), colors: Vec::new(), bodies: 0 };
     let b = Rect { a: p(foot.body.a.x, -foot.body.b.y), b: p(foot.body.b.x, -foot.body.a.y) };
     let pads: Vec<Rect> = foot.pads.iter().filter(|q| q.kind == Kind::Smd).map(|q| q.area()).map(|r| Rect { a: p(r.a.x, -r.b.y), b: p(r.b.x, -r.a.y) }).collect();
+    let own = crate::shapes::draw(&mut s, foot, b, kind, height)?;
     match kind {
+        _ if own => {}
         "chip" => {
             let long = b.b.x - b.a.x;
             let end = (long * 0.22).min(0.6);
@@ -98,6 +146,13 @@ pub fn make(foot: &Foot, kind: &str, height: f64, to: &Path) -> Res<()> {
                 let (x, y) = (q.at.x, -q.at.y);
                 s.block([x - 0.32, y - 0.32, 2.54], [x + 0.32, y + 0.32, height.max(3.0)], GOLD);
                 s.block([x - 0.32, y - 0.32, -3.0], [x + 0.32, y + 0.32, 0.0], GOLD);
+            }
+            // Without holes: two rows of pins, each with a foot on its pad.
+            for (q, r) in foot.pads.iter().filter(|q| q.kind == Kind::Smd).zip(&pads) {
+                let (x, out) = (q.at.x, (-q.at.y).signum());
+                let y = out * 1.27;
+                s.block([x - 0.32, y - 0.32, 2.54], [x + 0.32, y + 0.32, height.max(3.0)], GOLD);
+                s.block([x - 0.32, y.min(r.a.y + 0.2), 0.0], [x + 0.32, y.max(r.b.y - 0.2), 0.3], GOLD);
             }
         }
         "ic" | "metal" => {
@@ -142,9 +197,9 @@ pub fn make(foot: &Foot, kind: &str, height: f64, to: &Path) -> Res<()> {
                 s.round(inside(q.at.x, b.a.x, b.b.x), inside(-q.at.y, b.a.y, b.b.y), height, d, 0.01, MARK);
             }
         }
-        other => return Err(format!("there is no body '{other}'; there are ic, chip, header and metal")),
+        other => return Err(format!("there is no body '{other}'; there are ic, chip, header, metal, {}", crate::shapes::KINDS.join(", "))),
     }
-    for q in foot.pads.iter().filter(|q| q.kind == Kind::Thru && kind != "header" && q.shape == Shape::Circle) {
+    for q in foot.pads.iter().filter(|q| q.kind == Kind::Thru && !own && kind != "header" && q.shape == Shape::Circle) {
         s.block([q.at.x - 0.25, -q.at.y - 0.25, -2.0], [q.at.x + 0.25, -q.at.y + 0.25, 0.0], METAL);
     }
     let colors: Vec<Value> = s.colors.iter().map(|(color, bodies)| json!({ "command": "appearance.assign", "params": { "bodies": bodies, "color": color } })).collect();

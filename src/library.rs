@@ -69,6 +69,12 @@ pub fn put_footprint(dir: &Path, name: &str, footprint: Node) -> Res<String> {
     Ok(format!("{OWN}:{name}"))
 }
 
+/// A footprint of the project itself.
+pub fn footprint_in(dir: &Path, name: &str) -> Res<Node> {
+    let path = dir.join("parts.pretty").join(format!("{name}.kicad_mod"));
+    parse(&std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?)
+}
+
 /// The `share/kicad` folder with `symbols/` and `footprints/`.
 pub fn share() -> Res<PathBuf> {
     let mut places: Vec<PathBuf> = Vec::new();

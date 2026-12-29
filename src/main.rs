@@ -18,6 +18,7 @@ mod route;
 mod sch;
 mod search;
 mod sexpr;
+mod shapes;
 mod sheet;
 mod symbol;
 mod update;
@@ -61,6 +62,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "part_add", about: "Bring a part into the project: symbol, footprint, 3D body, order number. KiCad's own drawings first, compared pin by pin and pad by pad with EasyEDA's; else EasyEDA's", project: true, changes: true, fields: &[PART, ("symbol", "string", false, "Take this symbol"), ("footprint", "string", false, "Take this footprint"), ("model", "string", false, "made (default): a simple 3D body; shop: the one of EasyEDA. Only when KiCad has no footprint"), ("height", "number", false, "Height of the part in mm, for the made body")] },
     Tool { name: "part_check", about: "Compare a part of the project with what you read in its datasheet, and note the result", project: true, changes: true, fields: &[PART, ("pins", "objects", false, "[{\"number\": \"1\", \"name\": \"VCC\"}, ...]"), ("numbers", "object", false, "The land pattern, as for footprint_make"), ("page", "string", false, "Where it stands in the datasheet")] },
     Tool { name: "footprint_families", about: "The package families of footprint_make and their numbers", project: false, changes: false, fields: &[] },
+    Tool { name: "body_make", about: "Draw the 3D body of parts on the board again, with the real height and a kind that looks like the part: plug, terminal, socket, stack, stack-short, usb-c, usb-a, hdmi, vga, rj45, button, dip, slide, knob, electrolytic, diode (band at pad 1), header, ic, chip, metal", project: true, changes: true, fields: &[("refs", "strings", true, "Parts with the same footprint, such as [\"J1\"]"), ("height", "number", true, "Height of the part above the board in mm, from the drawing of its maker"), ("kind", "string", false, "Default: by the name of the footprint"), ("name", "string", false, "Name of the file in the folder 3d; default: the name of the footprint")] },
     Tool { name: "footprint_copy", about: "Copy a library footprint into the project (parts:NAME), with no hole smaller than 'least_hole': small holes cost more; or with a 3D body of its own", project: true, changes: true, fields: &[("footprint", "string", true, "LIBRARY:NAME"), ("least_hole", "number", false, "mm, default 0.3"), ("name", "string", false, "Default: the same name"), ("height", "number", false, "Give it a simple 3D body of this height, mm")] },
     Tool { name: "footprint_make", about: "Draw a footprint from the numbers of a datasheet, with a 3D body when 'height' is given; it is parts:NAME", project: true, changes: true, fields: &[("name", "string", true, "Name"), ("numbers", "object", true, "Family and dimensions in mm; see footprint_families"), ("height", "number", false, "Height of the body, mm"), ("about", "string", false, "Description, with the page of the datasheet")] },
     Tool { name: "symbol_make", about: "Draw a schematic symbol from a pin list; it is parts:NAME", project: true, changes: true, fields: &[("name", "string", true, "Name"), ("pins", "objects", true, "[{\"number\", \"name\", \"type\"?, \"side\"?}, ...]"), ("letter", "string", false, "Reference letter, default U"), ("about", "string", false, "Description"), ("datasheet", "string", false, "Link")] },
@@ -219,11 +221,7 @@ fn footprint_copy(project: &Project, a: &Args) -> Res<Value> {
     }
     let name = easyeda::clean(&a.text("name").unwrap_or_else(|| from.split_once(':').map_or(from.as_str(), |x| x.1).to_string()));
     if let Some(height) = a.number("height") {
-        let lines = node.items().iter().filter(|n| n.value("layer") == "F.Fab" && matches!(n.head(), "fp_line" | "fp_rect"));
-        let ends = lines.flat_map(|n| ["start", "end"].map(|e| n.get(e).map_or(p(0.0, 0.0), |q| p(q.num(1), q.num(2)))));
-        let shapes = node.items().iter().filter(|n| n.is("fp_poly") && n.value("layer") == "F.Fab").filter_map(|n| n.get("pts"));
-        let corners = shapes.flat_map(|n| n.all("xy").map(|q| p(q.num(1), q.num(2))).collect::<Vec<_>>());
-        let body = geo::Rect::around(ends.chain(corners)).ok_or(format!("{from} has no body on F.Fab"))?;
+        let body = outline_of(&node, &from)?;
         let shape = foot::Foot { name: from.clone(), about: String::new(), tags: String::new(), pads: foot::read(&node), body, thermal: None, model: None };
         let dir = project.dir.join("3d");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -231,6 +229,62 @@ fn footprint_copy(project: &Project, a: &Args) -> Res<Value> {
         node.set(sexpr::make(&format!("(model {} (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))", sexpr::quote(&format!("${{KIPRJMOD}}/3d/{name}.step")))));
     }
     Ok(json!({ "footprint": library::put_footprint(&project.dir, &name, node)?, "holes_changed": changed }))
+}
+
+/// The outline of a footprint on the layer of the assembly drawing.
+fn outline_of(node: &sexpr::Node, name: &str) -> Res<geo::Rect> {
+    let lines = node.items().iter().filter(|n| n.value("layer") == "F.Fab" && matches!(n.head(), "fp_line" | "fp_rect"));
+    let ends = lines.flat_map(|n| ["start", "end"].map(|e| n.get(e).map_or(p(0.0, 0.0), |q| p(q.num(1), q.num(2)))));
+    let shapes = node.items().iter().filter(|n| n.is("fp_poly") && n.value("layer") == "F.Fab").filter_map(|n| n.get("pts"));
+    let corners = shapes.flat_map(|n| n.all("xy").map(|q| p(q.num(1), q.num(2))).collect::<Vec<_>>());
+    geo::Rect::around(ends.chain(corners)).ok_or(format!("{name} has no body on F.Fab"))
+}
+
+/// A new 3D body for parts that stand on the board already; tracks and places stay.
+fn body_make(project: &Project, a: &Args) -> Res<Value> {
+    let refs = a.texts("refs");
+    let mut board = project.load("kicad_pcb")?;
+    let find = |n: &sexpr::Node| n.is("footprint") && refs.iter().any(|r| r == n.property("Reference"));
+    let found: Vec<&sexpr::Node> = board.items().iter().filter(|n| find(n)).collect();
+    let first = found.first().ok_or(format!("the board has no part {}", refs.join(", ")))?;
+    if found.len() != refs.len() {
+        return Err(format!("the board has only {} of the {} parts", found.len(), refs.len()));
+    }
+    let id = first.arg(1).to_string();
+    if found.iter().any(|n| n.arg(1) != id) {
+        return Err("these parts do not have the same footprint".into());
+    }
+    if found.iter().any(|n| n.value("layer") != "F.Cu") {
+        return Err("a part on the back: its pads are mirrored; not possible yet".into());
+    }
+    let own = id.split_once(':').map_or(id.as_str(), |x| x.1).to_string();
+    // The board keeps the angle of a pad with the angle of its part in it.
+    let turn = first.at().2;
+    let mut pads = foot::read(first);
+    pads.iter_mut().for_each(|q| q.angle = (q.angle - turn).rem_euclid(360.0));
+    let shape = foot::Foot { name: own.clone(), about: String::new(), tags: String::new(), pads, body: outline_of(first, &id)?, thermal: None, model: None };
+    let kind = a.text("kind").unwrap_or_else(|| model::guess(&shape).to_string());
+    let name = easyeda::clean(&a.text("name").unwrap_or(own.clone()));
+    let dir = project.dir.join("3d");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    model::make(&shape, &kind, a.number("height").unwrap_or(0.0), &dir.join(format!("{name}.step")))?;
+    let line = sexpr::make(&format!("(model {} (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))", sexpr::quote(&format!("${{KIPRJMOD}}/3d/{name}.step"))));
+    let mut set = 0;
+    for n in board.items_mut().iter_mut().filter(|n| find(n)) {
+        while n.get("model").is_some() {
+            n.remove("model");
+        }
+        n.set(line.clone());
+        set += 1;
+    }
+    project.save("kicad_pcb", &board)?;
+    if id.starts_with("parts:") {
+        let mut node = library::footprint_in(&project.dir, &own)?;
+        node.remove("model");
+        node.set(line);
+        library::put_footprint(&project.dir, &own, node)?;
+    }
+    Ok(json!({ "body": format!("3d/{name}.step"), "kind": kind, "parts": set }))
 }
 
 fn footprint_make(project: &Project, a: &Args) -> Res<Value> {
@@ -339,6 +393,7 @@ fn call(name: &str, input: Value) -> Res<Value> {
             Ok(json!({ "symbol": library::put_symbol(&project.dir, symbol::write(&about, &pins)?)?, "pins": pins.len() }))
         }
         "footprint_make" => footprint_make(&project, &a),
+        "body_make" => body_make(&project, &a),
         "footprint_copy" => footprint_copy(&project, &a),
         "sch_sheet" => sch::sheet(&project, &a.need("name"), a.text("paper").as_deref().unwrap_or("A4")),
         "sch_add" => sch_add(&project, &a),
