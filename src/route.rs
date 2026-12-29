@@ -148,11 +148,11 @@ fn job<'a>(board: &Node, rules: &'a Rules) -> Res<Job<'a>> {
     let outside = (0..all).map(|c| far(c, rules.edge + rules.width / 2.0 + 0.01)).collect();
     let outside_via = (0..all).map(|c| far(c, rules.edge + rules.via / 2.0 + 0.01)).collect();
     let areas: Vec<(String, usize)> =
-        board.all("zone").filter(|z| pcb::whole(z, if border.is_empty() { &edge } else { &border })).map(|z| (z.value("net").to_string(), usize::from(z.value("layer") == "B.Cu"))).collect();
+        board.all("zone").filter(|z| pcb::whole(z, if border.is_empty() { &edge } else { &border })).map(|z| (z.value("net").to_string(), level(z))).collect();
     // The shape of a ground area over most of the board is not meant: tracks may cut that.
     let mut power = [vec![0; all], vec![0; all]];
     let mut owners: Vec<String> = Vec::new();
-    for z in board.all("zone").filter(|z| !areas.iter().any(|a| a.0 == z.value("net"))) {
+    for z in board.all("zone").filter(|z| level(z) != INNER && !areas.iter().any(|a| a.0 == z.value("net"))) {
         let net = z.value("net");
         let points: Vec<P> = z.get("polygon").and_then(|q| q.get("pts")).map(|q| q.all("xy").map(|c| p(c.num(1), c.num(2))).collect()).unwrap_or_default();
         let shape: Vec<(P, P)> = (0..points.len()).map(|i| (points[i], points[(i + 1) % points.len()])).collect();
@@ -165,6 +165,17 @@ fn job<'a>(board: &Node, rules: &'a Rules) -> Res<Job<'a>> {
         (0..all).filter(|c| pcb::inside(&shape, grid.at(*c))).for_each(|c| layer[c] = who);
     }
     Ok(Job { grid, rules, pads, outside, outside_via, areas, power, owners, stuck: Mutex::default() })
+}
+
+/// An inner layer of a board with four: it holds an area of one net, and every via of that net is joined.
+const INNER: usize = 2;
+
+fn level(n: &Node) -> usize {
+    match n.value("layer") {
+        "F.Cu" => 0,
+        l if l.starts_with("In") => INNER,
+        _ => 1,
+    }
 }
 
 /// A filled piece of a copper area.
@@ -181,7 +192,7 @@ fn fills(board: &Node, net: &str) -> Vec<Fill> {
         .filter_map(|f| {
             let q: Vec<P> = f.get("pts")?.all("xy").map(|c| p(c.num(1), c.num(2))).collect();
             let edge = (0..q.len()).map(|i| (q[i], q[(i + 1) % q.len()])).collect();
-            Some(Fill { layer: usize::from(f.value("layer") == "B.Cu"), edge })
+            Some(Fill { layer: level(f), edge })
         })
         .collect()
 }
@@ -671,7 +682,7 @@ impl Job<'_> {
             }
             (Thing::Fill(f), Thing::Pad(q)) | (Thing::Pad(q), Thing::Fill(f)) => {
                 // The spokes of an area end in the pad.
-                q.layers[f.layer] && (pcb::inside(&f.edge, q.at) || f.edge.iter().any(|e| pcb::distance(e.0, q.copper) < 0.01))
+                q.layers.get(f.layer).copied().unwrap_or(q.hole > 0.0) && (pcb::inside(&f.edge, q.at) || f.edge.iter().any(|e| pcb::distance(e.0, q.copper) < 0.01))
             }
             (Thing::Fill(f), Thing::Track(t)) | (Thing::Track(t), Thing::Fill(f)) => {
                 t.layer == f.layer && [t.a, t.b].iter().any(|e| pcb::inside(&f.edge, *e) || f.edge.iter().any(|s| point_to_segment(*e, s.0, s.1) < on(t.width)))
@@ -709,6 +720,7 @@ impl Job<'_> {
                     let n = ((t.b - t.a).len() / self.grid.step).ceil().max(1.0);
                     (0..=n as usize).for_each(|i| add(t.layer, t.a + (t.b - t.a) * (i as f64 / n)));
                 }
+                Thing::Fill(f) if f.layer == INNER => (),
                 Thing::Fill(f) => f.edge.iter().for_each(|e| add(f.layer, e.0)),
                 Thing::Via(v) => {
                     (0..2).for_each(|l| add(l, v.at));
@@ -747,6 +759,8 @@ impl Job<'_> {
                 None => islands.swap_remove(0),
             };
             let new_vias: Vec<P> = done.vias[vias..].iter().map(|v| v.at).collect();
+            // To an inner area: any via will do, so the goal is the other side.
+            let area = area.map(|l| if l == INNER { 1 - start.points.first().map_or(0, |q| q.0) } else { l });
             let Some((path, first, last)) = self.way(net, &start, &islands, area, track_map, via_map, &new_vias, crowd) else {
                 let ends = std::iter::once(&start).chain(&islands).filter_map(|i| i.points.first()).map(|q| q.2).take(6).collect();
                 if let Ok(mut stuck) = self.stuck.lock() {

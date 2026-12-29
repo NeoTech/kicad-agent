@@ -647,10 +647,10 @@ pub fn area(project: &Project, net: &str, layer: &str, clearance: f64, corners: 
     if !corners.is_empty() && corners.len() < 3 {
         return Err("points: three corners or more".into());
     }
-    if !["F.Cu", "B.Cu"].contains(&layer) {
-        return Err("layer: F.Cu or B.Cu".into());
-    }
     let mut board = project.load("kicad_pcb")?;
+    if !layer.ends_with(".Cu") || !board.get("layers").is_some_and(|l| l.items().iter().any(|n| n.arg(1) == layer)) {
+        return Err("layer: F.Cu or B.Cu; In1.Cu or In2.Cu on a board with four layers (pcb_layers)".into());
+    }
     let net = known_net(project, &board, net)?;
     let r = Rect::around(edge(&board).iter().map(|e| e.0)).ok_or("the board has no outline; use pcb_outline first")?;
     let edges = edge(&board);
@@ -671,6 +671,53 @@ pub fn area(project: &Project, net: &str, layer: &str, clearance: f64, corners: 
     )));
     project.save("kicad_pcb", &board)?;
     Ok(json!({ "net": net, "layer": layer }))
+}
+
+/// Four copper layers: two inner ones, each with an area of one net over the whole board.
+pub fn layers(project: &Project, inner: &[String]) -> Res<Value> {
+    let [one, two] = inner else { return Err("inner: two nets, such as [\"GND\", \"+3V3\"]".into()) };
+    let mut board = project.load("kicad_pcb")?;
+    let list = board.get_mut("layers").ok_or("the board has no layers")?;
+    if list.items().iter().any(|n| n.arg(1) == "In1.Cu") {
+        return Err("the board has four layers already".into());
+    }
+    let at = list.items().iter().position(|n| n.arg(1) == "B.Cu").ok_or("the board has no B.Cu")?;
+    list.items_mut().splice(at..at, [make("(4 \"In1.Cu\" power)"), make("(6 \"In2.Cu\" power)")]);
+    for name in [one, two] {
+        known_net(project, &board, name)?;
+    }
+    project.save("kicad_pcb", &board)?;
+    area(project, one, "In1.Cu", 0.2, &[], false)?;
+    area(project, two, "In2.Cu", 0.2, &[], false)?;
+    Ok(json!({ "layers": ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"], "inner": inner }))
+}
+
+pub struct PairWish<'a> {
+    pub layer: &'a str,
+    pub width: f64,
+    pub gap: f64,
+    pub equal: f64,
+}
+
+/// Draws two lines side by side along a centre line, from pad to pad.
+pub fn pair(project: &Project, nets: &[String], points: &[P], wish: &PairWish) -> Res<Value> {
+    if nets.len() != 2 || !["F.Cu", "B.Cu"].contains(&wish.layer) || !(0.1..=3.0).contains(&wish.width) || !(0.1..=3.0).contains(&wish.gap) {
+        return Err("a pair needs two nets, F.Cu or B.Cu, and a width and a gap of 0.1 to 3 mm".into());
+    }
+    let mut board = project.load("kicad_pcb")?;
+    let names = nets.iter().map(|n| known_net(project, &board, n)).collect::<Res<Vec<_>>>()?;
+    let layer = usize::from(wish.layer == "B.Cu");
+    let all: Vec<Pad> = board.all("footprint").flat_map(pads).filter(|q| q.layers[layer]).collect();
+    let on = |net: &String| all.iter().filter(|q| q.net == *net).map(|q| q.at).collect::<Vec<_>>();
+    let done = crate::pair::draw(points, wish.width, wish.gap, &[on(&names[0]), on(&names[1])], 3.0, wish.equal)?;
+    for (net, line) in names.iter().zip(&done.lines) {
+        for w in line.windows(2) {
+            insert(&mut board, segment(&crate::route::Track { net: net.clone(), a: w[0], b: w[1], width: wish.width, layer }));
+        }
+    }
+    project.save("kicad_pcb", &board)?;
+    let r = |v: f64| (v * 100.0).round() / 100.0;
+    Ok(json!({ "nets": names, "lengths": done.lines.iter().map(|l| r(crate::pair::length(l))).collect::<Vec<_>>(), "difference_before": r(done.before), "difference": r(done.after), "bumps": done.bumps }))
 }
 
 pub fn unroute(project: &Project, nets: &[String]) -> Res<Value> {

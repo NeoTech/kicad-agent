@@ -71,15 +71,17 @@ pub fn export(project: &Project) -> Res<Value> {
         std::fs::remove_dir_all(&gerbers).map_err(io)?;
     }
     std::fs::create_dir_all(&gerbers).map_err(io)?;
-    let layers = "F.Cu,B.Cu,F.Paste,B.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts";
+    let four = project.load("kicad_pcb")?.get("layers").is_some_and(|l| l.items().iter().any(|n| n.arg(1) == "In1.Cu"));
+    let layers = format!("F.Cu,{}B.Cu,F.Paste,B.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts", if four { "In1.Cu,In2.Cu," } else { "" });
     let run = |args: &[&str]| kicad::run(&project.dir, args);
-    run(&["pcb", "export", "gerbers", "--layers", layers, "-o", "fab/gerbers/", &board])?;
+    run(&["pcb", "export", "gerbers", "--layers", &layers, "-o", "fab/gerbers/", &board])?;
     run(&["pcb", "export", "drill", "--excellon-separate-th", "-o", "fab/gerbers/", &board])?;
     run(&["pcb", "export", "pos", "--format", "csv", "--units", "mm", "-o", "fab/places.csv", &board])?;
     run(&["sch", "export", "bom", "-o", "fab/parts.csv", &sheet])?;
     let mut names: Vec<_> = std::fs::read_dir(&gerbers).map_err(io)?.flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
-    for need in ["F_Cu", "B_Cu", "F_Mask", "B_Mask", "Edge_Cuts", ".drl"] {
+    let inner: &[&str] = if four { &["In1_Cu", "In2_Cu"] } else { &[] };
+    for need in ["F_Cu", "B_Cu", "F_Mask", "B_Mask", "Edge_Cuts", ".drl"].iter().chain(inner) {
         if !names.iter().any(|n| n.contains(need)) {
             return Err(format!("the export has no {need} file"));
         }

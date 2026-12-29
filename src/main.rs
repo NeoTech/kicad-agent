@@ -11,6 +11,7 @@ mod library;
 mod logo;
 mod model;
 mod net;
+mod pair;
 mod parts;
 mod pcb;
 mod project;
@@ -86,6 +87,8 @@ const TOOLS: &[Tool] = &[
     Tool { name: "pcb_route", about: "Draw the missing tracks on two layers; lists the nets that found no way", project: true, changes: true, fields: &[("nets", "strings", false, "Default: all"), ("width", "number", false, "Track width in mm, default from the project"), ("within", "points", false, "[[x, y], ...]: corners of the space where these nets may run, for one side of an isolated board")] },
     Tool { name: "pcb_copper", about: "How the copper of a net hangs together: its pieces, vias and narrowest track. For supply nets: a clean check says nothing about current. Run check first, it fills the areas", project: true, changes: false, fields: &[("nets", "strings", true, "Such as [\"GND\", \"+5V\"]")] },
     Tool { name: "pcb_join", about: "Tracks between the pieces of a copper area that other tracks cut apart. The areas must be filled: run check first", project: true, changes: true, fields: &[("net", "string", true, "Such as GND")] },
+    Tool { name: "pcb_layers", about: "Give the board four copper layers: the two inner ones each hold one net over the whole board. Pads of these nets then need only one via", project: true, changes: true, fields: &[("inner", "strings", true, "The two nets from the top, such as [\"GND\", \"+3V3\"]")] },
+    Tool { name: "pcb_pair", about: "Draw two lines that carry one signal (HDMI, Ethernet, USB) side by side along a centre line, from pad to pad, and make them equal in length with small bumps. Before pcb_route: the router goes around them", project: true, changes: true, fields: &[("nets", "strings", true, "The two nets"), ("points", "points", true, "Centre line of the pair: start between the two pads"), ("layer", "string", false, "F.Cu or B.Cu; default F.Cu"), ("width", "number", false, "mm; default 0.2"), ("gap", "number", false, "mm between the two; default 0.15. Width and gap decide the impedance: take them from the calculator of the board maker"), ("equal", "number", false, "Bumps from this difference on, in mm; default 0.1")] },
     Tool { name: "pcb_track", about: "Draw one track by hand, before pcb_route: the router goes around it. Run check afterwards", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("points", "points", true, "[[x, y], ...]: the corners of the track"), ("layer", "string", false, "B.Cu (default) or F.Cu"), ("width", "number", false, "mm, default 0.5")] },
     Tool { name: "pcb_solid", about: "Join pads to their copper area without spokes: for power pads, or where tracks leave no room for two spokes", project: true, changes: true, fields: &[("pads", "strings", true, "Such as U5.7")] },
     Tool { name: "pcb_stitch", about: "Vias that join the areas of one net on both sides, after routing", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("pitch", "number", false, "One via for each square of this size in mm, default 5")] },
@@ -421,6 +424,12 @@ fn call(name: &str, input: Value) -> Res<Value> {
         "pcb_route" => pcb::route(&project, &a.texts("nets"), a.number("width"), a.points("within")),
         "pcb_copper" => pcb::copper(&project, &a.texts("nets")),
         "pcb_join" => pcb::join(&project, &a.need("net")),
+        "pcb_layers" => pcb::layers(&project, &a.texts("inner")),
+        "pcb_pair" => {
+            let layer = a.text("layer");
+            let wish = pcb::PairWish { layer: layer.as_deref().unwrap_or("F.Cu"), width: a.number("width").unwrap_or(0.2), gap: a.number("gap").unwrap_or(0.15), equal: a.number("equal").unwrap_or(0.1) };
+            pcb::pair(&project, &a.texts("nets"), &a.points("points"), &wish)
+        }
         "pcb_track" => pcb::track(&project, &a.need("net"), a.text("layer").as_deref().unwrap_or("B.Cu"), a.number("width").unwrap_or(0.5), &a.points("points")),
         "pcb_solid" => pcb::solid(&project, &a.texts("pads")),
         "pcb_stitch" => pcb::stitch(&project, &a.need("net"), a.number("pitch").unwrap_or(5.0)),
