@@ -182,6 +182,24 @@ fn level(n: &Node) -> usize {
 struct Fill {
     layer: usize,
     edge: Vec<(P, P)>,
+    /// Where a track may end on it.
+    ends: Vec<P>,
+}
+
+impl Fill {
+    /// Places so far inside the edge that a track which ends there does not stick out: the edge itself has only just the clearance.
+    fn inside(&mut self, far: f64) {
+        let turn: f64 = self.edge.iter().map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f64>().signum();
+        let n = self.edge.len();
+        self.ends = (0..n)
+            .filter_map(|i| {
+                let ((a, q), (_, b)) = (self.edge[i], self.edge[(i + 1) % n]);
+                let across = |v: P| p(-v.y, v.x) * (turn / v.len().max(1e-9));
+                let way = across(q - a) + across(b - q);
+                (way.len() > 0.1).then(|| q + way * (far / way.len()))
+            })
+            .collect();
+    }
 }
 
 fn fills(board: &Node, net: &str) -> Vec<Fill> {
@@ -192,7 +210,7 @@ fn fills(board: &Node, net: &str) -> Vec<Fill> {
         .filter_map(|f| {
             let q: Vec<P> = f.get("pts")?.all("xy").map(|c| p(c.num(1), c.num(2))).collect();
             let edge = (0..q.len()).map(|i| (q[i], q[(i + 1) % q.len()])).collect();
-            Some(Fill { layer: level(f), edge })
+            Some(Fill { layer: level(f), edge, ends: q })
         })
         .collect()
 }
@@ -229,13 +247,18 @@ pub fn copper(board: &Node, net: &str, rules: &Rules) -> Res<Copper> {
 /// Tracks between the pieces of a net whose copper areas do not hang together, and how many pieces stay alone.
 pub fn join(board: &Node, net: &str, rules: &Rules) -> Res<(Done, Vec<P>)> {
     let job = job(board, rules)?;
-    let fills = fills(board, net);
+    let mut fills = fills(board, net);
     if fills.is_empty() {
         return Err(format!("the areas of {net} are not filled yet; run check first"));
     }
     let mut done = drawn(board);
     let (tracks, vias) = (done.tracks.len(), done.vias.len());
     let (track_map, via_map) = job.blocked(net, &done);
+    for f in fills.iter_mut().filter(|f| f.layer < 2) {
+        f.inside(rules.width / 2.0);
+        // The middle of a free cell: then the whole end of the track has its clearance.
+        f.ends = f.ends.iter().filter_map(|q| job.grid.near(*q)).filter(|c| !track_map[f.layer][*c]).map(|c| job.grid.at(c)).collect();
+    }
     let n = job.grid.w * job.grid.h;
     let free = Crowd { used: vec![0; n * 3], past: vec![0; n * 3], now: 0 };
     let mut alone = Vec::new();
@@ -721,7 +744,7 @@ impl Job<'_> {
                     (0..=n as usize).for_each(|i| add(t.layer, t.a + (t.b - t.a) * (i as f64 / n)));
                 }
                 Thing::Fill(f) if f.layer == INNER => (),
-                Thing::Fill(f) => f.edge.iter().for_each(|e| add(f.layer, e.0)),
+                Thing::Fill(f) => f.ends.iter().for_each(|e| add(f.layer, *e)),
                 Thing::Via(v) => {
                     (0..2).for_each(|l| add(l, v.at));
                     island.plated = true;
@@ -1028,6 +1051,29 @@ mod tests {
         assert!(alone.is_empty() && done.vias.len() == 2, "{} {}", alone.len(), done.vias.len());
         let whole = board(&format!("(zone (net \"A\") (layer \"F.Cu\") {})", fill(0.5, 19.5)));
         assert!(join(&whole, "A", &rules()).unwrap().0.tracks.is_empty());
+    }
+
+    /// An area comes as near to other copper as it may. A track that ends on its edge would come nearer.
+    #[test]
+    fn a_track_that_joins_areas_keeps_the_clearance() {
+        let fill = |a: f64, b: f64| format!("(filled_polygon (layer \"F.Cu\") (pts (xy {a} 3) (xy {b} 3) (xy {b} 7) (xy {a} 7)))");
+        let via = |q: P| format!("(via (at {} {}) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"W\"))", q.x, q.y);
+        let mut joined = 0;
+        for angle in (180..=360).step_by(5) {
+            // Beside each of the four corners that look at each other a via of another net, 0.21 mm away.
+            let (y, x) = f64::from(angle).to_radians().sin_cos();
+            let vias = [(5.43, 3.0, 1.0, 1.0), (6.57, 3.0, -1.0, 1.0), (5.43, 7.0, 1.0, -1.0), (6.57, 7.0, -1.0, -1.0)].map(|c| p(c.0 + 0.51 * x * c.2, c.1 + 0.51 * y * c.3));
+            let cut = board(&format!("{} (zone (net \"A\") (layer \"F.Cu\") {} {})", vias.map(via).concat(), fill(0.5, 5.43), fill(6.57, 19.5)));
+            let (done, _) = join(&cut, "A", &rules()).unwrap();
+            joined += usize::from(!done.tracks.is_empty());
+            for t in &done.tracks {
+                for v in vias {
+                    let gap = point_to_segment(v, t.a, t.b) - 0.3 - t.width / 2.0;
+                    assert!(gap > 0.2 - 1e-6, "{angle} degrees: {gap} mm from the via at {v:?} to {:?} {:?}", t.a, t.b);
+                }
+            }
+        }
+        assert!(joined > 30, "{joined}");
     }
 
     #[test]
