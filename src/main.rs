@@ -4,6 +4,7 @@
 
 mod check;
 mod easyeda;
+mod field;
 mod foot;
 mod geo;
 mod kicad;
@@ -89,6 +90,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "pcb_join", about: "Tracks between the pieces of a copper area that other tracks cut apart. The areas must be filled: run check first", project: true, changes: true, fields: &[("net", "string", true, "Such as GND")] },
     Tool { name: "pcb_layers", about: "Give the board four copper layers: the two inner ones each hold one net over the whole board. Pads of these nets then need only one via", project: true, changes: true, fields: &[("inner", "strings", true, "The two nets from the top, such as [\"GND\", \"+3V3\"]")] },
     Tool { name: "pcb_pair", about: "Draw two lines that carry one signal (HDMI, Ethernet, USB) side by side along a centre line, from pad to pad, and make them equal in length with small bumps. Before pcb_route: the router goes around them", project: true, changes: true, fields: &[("nets", "strings", true, "The two nets"), ("points", "points", true, "Centre line of the pair: start between the two pads"), ("layer", "string", false, "F.Cu or B.Cu; default F.Cu"), ("width", "number", false, "mm; default 0.2"), ("gap", "number", false, "mm between the two; default 0.15. Width and gap decide the impedance: take them from the calculator of the board maker"), ("equal", "number", false, "Bumps from this difference on, in mm; default 0.1"), ("tail1", "points", false, "How the first line goes on alone after the last point, to a pin that stands apart; ends at the pin"), ("tail2", "points", false, "The same for the second line")] },
+    Tool { name: "pair_impedance", about: "Impedance of a pair in ohm, from the electric field of its cross-section: HDMI and Ethernet need 100, USB 90. The calculator of the board maker has the last word", project: false, changes: false, fields: &[("width", "number", true, "Width of a line in mm"), ("gap", "number", true, "Between the two lines"), ("height", "number", true, "From the lines down to the next ground layer"), ("er", "number", false, "Of the board material; default 4.4"), ("copper", "number", false, "Thickness of the lines; default 0.035"), ("mask", "number", false, "Thickness of the solder mask; default 0.02"), ("beside", "number", false, "From a line to the ground copper beside it; default: none there")] },
     Tool { name: "pcb_track", about: "Draw one track by hand, before pcb_route: the router goes around it. Run check afterwards", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("points", "points", true, "[[x, y], ...]: the corners of the track"), ("layer", "string", false, "B.Cu (default) or F.Cu"), ("width", "number", false, "mm, default 0.5")] },
     Tool { name: "pcb_solid", about: "Join pads to their copper area without spokes: for power pads, or where tracks leave no room for two spokes", project: true, changes: true, fields: &[("pads", "strings", true, "Such as U5.7")] },
     Tool { name: "pcb_stitch", about: "Vias that join the areas of one net on both sides, after routing", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("pitch", "number", false, "One via for each square of this size in mm, default 5")] },
@@ -357,7 +359,12 @@ fn call(name: &str, input: Value) -> Res<Value> {
             "sheet_read" => sheet::read(&a.need("source"), a.text("find").as_deref(), a.text("pages").as_deref(), a.number("around").unwrap_or(2.0).clamp(0.0, 40.0) as usize),
             "parts_update" => parts::update(),
             "footprint_families" => Ok(json!(foot::FAMILIES)),
-            "symbol_search" => Ok(library::search_symbols(&a.need("query"), limit)?.into_iter().map(|(id, about)| json!({ "symbol": id, "about": about })).collect()),
+            "pair_impedance" => {
+            let get = |name: &str, default: f64| a.number(name).unwrap_or(default);
+            let s = field::Section { width: get("width", 0.0), gap: get("gap", 0.0), height: get("height", 0.0), copper: get("copper", 0.035), er: get("er", 4.4), mask: get("mask", 0.02), beside: a.number("beside") };
+            return Ok(json!({ "ohm": (field::pair(&s)? * 10.0).round() / 10.0 }));
+        }
+        "symbol_search" => Ok(library::search_symbols(&a.need("query"), limit)?.into_iter().map(|(id, about)| json!({ "symbol": id, "about": about })).collect()),
             "footprint_search" => Ok(json!(library::search_footprints(&a.need("query"), limit)?)),
             "symbol_show" => {
                 let s = library::symbol(&a.need("symbol"))?;
