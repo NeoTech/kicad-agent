@@ -1,5 +1,12 @@
 # Changes
 
+## Next
+
+New:
+
+- `pcb_pair` draws two lines that carry one signal side by side, from pad to pad, and evens out their lengths with small curves. Each line can go on alone to a pin that stands apart.
+- `pcb_layers` makes a board with four copper layers. The two inner ones each hold one net, and the router joins its pads with one via.
+
 ## 0.3.0
 
 New:

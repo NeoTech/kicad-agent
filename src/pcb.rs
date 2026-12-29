@@ -693,6 +693,8 @@ pub fn layers(project: &Project, inner: &[String]) -> Res<Value> {
 }
 
 pub struct PairWish<'a> {
+    /// How each line goes on alone after the pair.
+    pub tails: [Vec<P>; 2],
     pub layer: &'a str,
     pub width: f64,
     pub gap: f64,
@@ -708,8 +710,8 @@ pub fn pair(project: &Project, nets: &[String], points: &[P], wish: &PairWish) -
     let names = nets.iter().map(|n| known_net(project, &board, n)).collect::<Res<Vec<_>>>()?;
     let layer = usize::from(wish.layer == "B.Cu");
     let all: Vec<Pad> = board.all("footprint").flat_map(pads).filter(|q| q.layers[layer]).collect();
-    let on = |net: &String| all.iter().filter(|q| q.net == *net).map(|q| q.at).collect::<Vec<_>>();
-    let done = crate::pair::draw(points, wish.width, wish.gap, &[on(&names[0]), on(&names[1])], 3.0, wish.equal)?;
+    let on = |net: &String| all.iter().filter(|q| q.net == *net).map(|q| q.copper).collect::<Vec<_>>();
+    let done = crate::pair::draw(points, wish.width, wish.gap, &[on(&names[0]), on(&names[1])], &wish.tails, 3.0, wish.equal)?;
     for (net, line) in names.iter().zip(&done.lines) {
         for w in line.windows(2) {
             insert(&mut board, segment(&crate::route::Track { net: net.clone(), a: w[0], b: w[1], width: wish.width, layer }));
