@@ -1,5 +1,11 @@
 # Changes
 
+## Next
+
+Better:
+
+- `pcb_join` keeps the clearance also at the ends of its tracks: they start inside the filled copper, not on its edge.
+
 ## 0.4.0
 
 New:
