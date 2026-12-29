@@ -1,6 +1,6 @@
 # Changes
 
-## Next
+## 0.4.0
 
 New:
 
