@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 pub struct Rules {
+    /// Corners of the space where new tracks may run, such as one side of an isolated board; empty: the whole board.
+    pub within: Vec<P>,
     pub clearance: f64,
     pub width: f64,
     pub via: f64,
@@ -29,6 +31,7 @@ impl Rules {
             return Err("width: 0.05 to 10 mm".into());
         }
         Ok(Rules {
+            within: Vec::new(),
             clearance: get(class, "clearance", 0.2).max(get(limits, "min_clearance", 0.0)),
             width,
             via: get(class, "via_diameter", 0.6).max(get(limits, "min_via_diameter", 0.0)),
@@ -107,6 +110,9 @@ struct Job<'a> {
     outside: Vec<bool>,
     outside_via: Vec<bool>,
     areas: Vec<(String, usize)>,
+    /// Whose small copper area lies on each place, front and back: 0 is nobody, else one more than the place in `owners`.
+    power: [Vec<u8>; 2],
+    owners: Vec<String>,
     /// Where the last try of a net ended: the start and what it did not reach.
     stuck: Mutex<BTreeMap<String, Vec<P>>>,
 }
@@ -130,16 +136,35 @@ fn job<'a>(board: &Node, rules: &'a Rules) -> Res<Job<'a>> {
         step += 0.05;
     }
     let grid = Grid { origin: r.a, step, w: (size.x / step) as usize + 1, h: (size.y / step) as usize + 1 };
+    let border = pcb::ring(&rules.within);
     let far = |cell: usize, need: f64| {
         let q = grid.at(cell);
+        if !border.is_empty() && !pcb::inside(&border, q) {
+            return true;
+        }
         !pcb::inside(&edge, q) || pcb::edge_distance(&edge, q) < need
     };
     let all = grid.w * grid.h;
     let outside = (0..all).map(|c| far(c, rules.edge + rules.width / 2.0 + 0.01)).collect();
     let outside_via = (0..all).map(|c| far(c, rules.edge + rules.via / 2.0 + 0.01)).collect();
     let areas: Vec<(String, usize)> =
-        board.all("zone").filter(|z| pcb::whole(z, &edge)).map(|z| (z.value("net").to_string(), usize::from(z.value("layer") == "B.Cu"))).collect();
-    Ok(Job { grid, rules, pads, outside, outside_via, areas, stuck: Mutex::default() })
+        board.all("zone").filter(|z| pcb::whole(z, if border.is_empty() { &edge } else { &border })).map(|z| (z.value("net").to_string(), usize::from(z.value("layer") == "B.Cu"))).collect();
+    // The shape of a ground area over most of the board is not meant: tracks may cut that.
+    let mut power = [vec![0; all], vec![0; all]];
+    let mut owners: Vec<String> = Vec::new();
+    for z in board.all("zone").filter(|z| !areas.iter().any(|a| a.0 == z.value("net"))) {
+        let net = z.value("net");
+        let points: Vec<P> = z.get("polygon").and_then(|q| q.get("pts")).map(|q| q.all("xy").map(|c| p(c.num(1), c.num(2))).collect()).unwrap_or_default();
+        let shape: Vec<(P, P)> = (0..points.len()).map(|i| (points[i], points[(i + 1) % points.len()])).collect();
+        let who = owners.iter().position(|o| o == net).unwrap_or_else(|| {
+            owners.push(net.to_string());
+            owners.len() - 1
+        });
+        let Ok(who) = u8::try_from(who + 1) else { continue };
+        let layer = &mut power[usize::from(z.value("layer") == "B.Cu")];
+        (0..all).filter(|c| pcb::inside(&shape, grid.at(*c))).for_each(|c| layer[c] = who);
+    }
+    Ok(Job { grid, rules, pads, outside, outside_via, areas, power, owners, stuck: Mutex::default() })
 }
 
 /// A filled piece of a copper area.
@@ -148,10 +173,8 @@ struct Fill {
     edge: Vec<(P, P)>,
 }
 
-/// Tracks between the pieces of a net whose copper areas do not hang together, and how many pieces stay alone.
-pub fn join(board: &Node, net: &str, rules: &Rules) -> Res<(Done, Vec<P>)> {
-    let job = job(board, rules)?;
-    let fills: Vec<Fill> = board
+fn fills(board: &Node, net: &str) -> Vec<Fill> {
+    board
         .all("zone")
         .filter(|z| z.value("net") == net)
         .flat_map(|z| z.all("filled_polygon"))
@@ -160,7 +183,42 @@ pub fn join(board: &Node, net: &str, rules: &Rules) -> Res<(Done, Vec<P>)> {
             let edge = (0..q.len()).map(|i| (q[i], q[(i + 1) % q.len()])).collect();
             Some(Fill { layer: usize::from(f.value("layer") == "B.Cu"), edge })
         })
-        .collect();
+        .collect()
+}
+
+/// How the copper of a net hangs together.
+pub struct Copper {
+    /// Of each piece with pads, the largest first: its pads and one place on it.
+    pub pieces: Vec<(usize, P)>,
+    /// Filled pieces, tracks or vias that touch no pad.
+    pub loose: usize,
+    pub vias: usize,
+    pub length: f64,
+    /// Width and place of the narrowest track.
+    pub narrowest: Option<(f64, P)>,
+}
+
+pub fn copper(board: &Node, net: &str, rules: &Rules) -> Res<Copper> {
+    let job = job(board, rules)?;
+    let done = drawn(board);
+    let islands = job.islands_with(net, &done, &fills(board, net));
+    let loose = islands.iter().filter(|i| i.pads == 0).count();
+    let mut pieces: Vec<(usize, P)> = islands.iter().filter(|i| i.pads > 0).filter_map(|i| Some((i.pads, i.points.first()?.2))).collect();
+    pieces.sort_by_key(|q| std::cmp::Reverse(q.0));
+    let tracks = || done.tracks.iter().filter(|t| t.net == net);
+    Ok(Copper {
+        pieces,
+        loose,
+        vias: done.vias.iter().filter(|v| v.net == net).count(),
+        length: tracks().map(|t| (t.b - t.a).len()).sum(),
+        narrowest: tracks().min_by(|a, b| a.width.total_cmp(&b.width)).map(|t| (t.width, t.a)),
+    })
+}
+
+/// Tracks between the pieces of a net whose copper areas do not hang together, and how many pieces stay alone.
+pub fn join(board: &Node, net: &str, rules: &Rules) -> Res<(Done, Vec<P>)> {
+    let job = job(board, rules)?;
+    let fills = fills(board, net);
     if fills.is_empty() {
         return Err(format!("the areas of {net} are not filled yet; run check first"));
     }
@@ -178,12 +236,15 @@ pub fn join(board: &Node, net: &str, rules: &Rules) -> Res<(Done, Vec<P>)> {
             break;
         }
         let start = islands.remove(at);
+        trace(|| format!("join: {} pieces, from one with {} pads at {:?}", islands.len() + 1, start.pads, start.points[0].2));
         let new_vias: Vec<P> = done.vias[vias..].iter().map(|v| v.at).collect();
         let before = done.tracks.len() + done.vias.len();
-        if let Some((path, first, last)) = job.way(&start, &islands, None, &track_map, &via_map, &new_vias, &free) {
+        if let Some((path, first, last)) = job.way(net, &start, &islands, None, &track_map, &via_map, &new_vias, &free) {
             job.draw(net, &path, first, last, &mut done);
         }
-        if done.tracks.len() + done.vias.len() == before {
+        // A way that does not touch the other piece would be drawn again without end.
+        let same = |i: &Island| i.points.iter().any(|q| q.0 == start.points[0].0 && q.2 == start.points[0].2) && i.pads == start.pads;
+        if done.tracks.len() + done.vias.len() == before || job.islands_with(net, &done, &fills).iter().any(same) {
             alone.push(start.points[0].2);
         }
     }
@@ -214,6 +275,13 @@ pub fn stitch(board: &Node, net: &str, pitch: f64, rules: &Rules) -> Res<Vec<Via
     Ok(best.into_values().map(|(_, at)| Via { net: net.into(), at, size: rules.via, drill: rules.drill }).collect())
 }
 
+/// So many rounds without a better result, then the rest is told and not drawn.
+const STALE: usize = 12;
+/// What a step through the power area of another net costs more; a step of its own costs 10.
+const THROUGH_POWER: u32 = 80;
+/// So many looks at each net after all have a way.
+const TIDY: usize = 3;
+
 pub fn route(board: &Node, only: &[String], rules: &Rules) -> Res<Done> {
     let job = job(board, rules)?;
     let r = Rect { a: job.grid.origin, b: job.grid.at(job.grid.w * job.grid.h - 1) };
@@ -238,7 +306,8 @@ pub fn route(board: &Node, only: &[String], rules: &Rules) -> Res<Done> {
     let mut halos: BTreeMap<&String, Vec<usize>> = BTreeMap::new();
     let mut todo: Vec<&String> = order.iter().collect();
     let maps: BTreeMap<&String, Blocked> = at_once(&order.iter().collect::<Vec<_>>(), |net| job.blocked(net, &old)).into_iter().collect();
-    let (mut least, mut still) = (usize::MAX, 0);
+    let (mut least, mut still, mut stale) = (usize::MAX, 0, 0);
+    let mut best_ways = ways.clone();
     for round in 0..60 {
         // Neighbours in the list are neighbours on the board: they do not go in the same group.
         // The last few stand in each other's way: one by one.
@@ -259,7 +328,14 @@ pub fn route(board: &Node, only: &[String], rules: &Rules) -> Res<Done> {
         }
         let bad = clashes(&ways, rules);
         trace(|| format!("round {round}: {} nets drawn, {} crossings", todo.len(), bad.len()));
-        if bad.is_empty() {
+        if bad.len() < 20 {
+            trace(|| bad.iter().map(|(a, b)| format!("  {a} x {b} {}", place(&ways, a, b, rules))).collect::<Vec<_>>().join("\n"));
+        }
+        stale = if bad.len() < least { 0 } else { stale + 1 };
+        if stale == 0 {
+            best_ways.clone_from(&ways);
+        }
+        if bad.is_empty() || stale >= STALE {
             break;
         }
         (0..n * 3).filter(|c| crowd.used[*c] > 1).for_each(|c| crowd.past[c] = (crowd.past[c] + 3).min(400));
@@ -274,6 +350,7 @@ pub fn route(board: &Node, only: &[String], rules: &Rules) -> Res<Done> {
             order.iter().filter(|net| bad.iter().any(|(a, b)| *a == *net || *b == *net)).collect()
         };
     }
+    ways = best_ways;
     // What still crosses is taken out, the net with the most crossings first, and gets a last try around the rest.
     let mut late: Vec<&String> = order.iter().filter(|net| ways[net].is_none()).collect();
     loop {
@@ -289,12 +366,47 @@ pub fn route(board: &Node, only: &[String], rules: &Rules) -> Res<Done> {
         ways.values().flatten().for_each(|w| fixed.add(w));
         ways.insert(net, job.net(net, &fixed, &free, &job.blocked(net, &fixed)));
     }
+    tidy(&job, &order, &old, &free, &mut ways);
     let mut best = Done::default();
     ways.values().flatten().for_each(|w| best.add(w));
     best.failed = order.iter().filter(|net| ways[net].is_none()).cloned().collect();
     let stuck = job.stuck.into_inner().unwrap_or_default();
     best.stuck = best.failed.iter().filter_map(|n| Some((n.clone(), stuck.get(n)?.clone()))).collect();
     Ok(best)
+}
+
+/// Length of the copper; a via counts as much as the search counts it.
+fn effort(way: &Done, step: f64) -> f64 {
+    way.tracks.iter().map(|t| (t.b - t.a).len()).sum::<f64>() + 15.0 * step * way.vias.len() as f64
+}
+
+/// While the nets fight for room they take detours. Now each one is drawn again between the others as they stand, and the
+/// new way stays only when it is shorter. So a finished board stays finished.
+fn tidy<'a>(job: &Job, order: &'a [String], old: &Done, free: &Crowd, ways: &mut BTreeMap<&'a String, Option<Done>>) {
+    let total = |ways: &BTreeMap<&String, Option<Done>>| {
+        let all: Vec<&Done> = ways.values().flatten().collect();
+        let length: f64 = all.iter().flat_map(|w| &w.tracks).map(|t| (t.b - t.a).len()).sum();
+        format!("{length:.0} mm, {} vias", all.iter().map(|w| w.vias.len()).sum::<usize>())
+    };
+    trace(|| format!("before the last look: {}", total(ways)));
+    for _ in 0..TIDY {
+        let mut shorter = 0;
+        for net in order {
+            let Some(before) = ways.get(net).and_then(|w| w.as_ref()).map(|w| effort(w, job.grid.step)) else { continue };
+            let mut fixed = old.clone();
+            ways.iter().filter(|(n, _)| **n != net).filter_map(|(_, w)| w.as_ref()).for_each(|w| fixed.add(w));
+            if let Some(way) = job.net(net, &fixed, free, &job.blocked(net, &fixed))
+                && effort(&way, job.grid.step) < before - job.grid.step
+            {
+                ways.insert(net, Some(way));
+                shorter += 1;
+            }
+        }
+        trace(|| format!("{shorter} nets are shorter: {}", total(ways)));
+        if shorter == 0 {
+            break;
+        }
+    }
 }
 
 fn trace(line: impl Fn() -> String) {
@@ -358,6 +470,16 @@ fn clash(a: &Done, b: &Done, r: &Rules) -> bool {
                 d - (v.size + w.size) / 2.0 < least || d - (v.drill + w.drill) / 2.0 < r.hole_to_hole - 1e-4
             })
     })
+}
+
+/// Where two nets are too near to each other, for the trace.
+fn place(ways: &BTreeMap<&String, Option<Done>>, a: &String, b: &String, rules: &Rules) -> String {
+    let one = |t: &Track| Done { tracks: vec![t.clone()], ..Done::default() };
+    let via = |v: &Via| Done { vias: vec![v.clone()], ..Done::default() };
+    let (Some(Some(a)), Some(Some(b))) = (ways.get(a), ways.get(b)) else { return String::new() };
+    let track = a.tracks.iter().find(|t| clash(&one(t), b, rules)).map(|t| (t.a, "track"));
+    let (at, what) = track.or_else(|| a.vias.iter().find(|v| clash(&via(v), b, rules)).map(|v| (v.at, "via"))).unwrap_or_default();
+    format!("{what} at {:.1},{:.1}", at.x, at.y)
 }
 
 fn clashes<'a>(ways: &BTreeMap<&'a String, Option<Done>>, rules: &Rules) -> Vec<(&'a String, &'a String)> {
@@ -533,21 +655,27 @@ impl Job<'_> {
         things.extend(done.tracks.iter().filter(|t| t.net == net).map(Thing::Track));
         things.extend(done.vias.iter().filter(|v| v.net == net).map(Thing::Via));
         things.extend(fills.iter().map(Thing::Fill));
+        // As KiCad sees it: the end of one track lies on the copper of the other.
+        let on = |width: f64| (width / 2.0 - 0.005).max(1e-3);
         let touch = |a: &Thing, b: &Thing| match (a, b) {
             (Thing::Pad(q), Thing::Track(t)) | (Thing::Track(t), Thing::Pad(q)) => {
                 q.layers[t.layer] && [t.a, t.b].iter().any(|e| pcb::distance(*e, q.copper) < 1e-6)
             }
             (Thing::Track(t), Thing::Track(u)) => {
                 t.layer == u.layer
-                    && ([t.a, t.b].iter().any(|e| point_to_segment(*e, u.a, u.b) < 1e-3)
-                        || [u.a, u.b].iter().any(|e| point_to_segment(*e, t.a, t.b) < 1e-3))
+                    && ([t.a, t.b].iter().any(|e| point_to_segment(*e, u.a, u.b) < on(u.width))
+                        || [u.a, u.b].iter().any(|e| point_to_segment(*e, t.a, t.b) < on(t.width)))
             }
-            (Thing::Via(v), Thing::Track(t)) | (Thing::Track(t), Thing::Via(v)) => point_to_segment(v.at, t.a, t.b) < 1e-3,
+            (Thing::Via(v), Thing::Track(t)) | (Thing::Track(t), Thing::Via(v)) => {
+                point_to_segment(v.at, t.a, t.b) < on(t.width) || [t.a, t.b].iter().any(|e| (*e - v.at).len() < on(v.size))
+            }
             (Thing::Fill(f), Thing::Pad(q)) | (Thing::Pad(q), Thing::Fill(f)) => {
                 // The spokes of an area end in the pad.
                 q.layers[f.layer] && (pcb::inside(&f.edge, q.at) || f.edge.iter().any(|e| pcb::distance(e.0, q.copper) < 0.01))
             }
-            (Thing::Fill(f), Thing::Track(t)) | (Thing::Track(t), Thing::Fill(f)) => t.layer == f.layer && [t.a, t.b].iter().any(|e| pcb::inside(&f.edge, *e)),
+            (Thing::Fill(f), Thing::Track(t)) | (Thing::Track(t), Thing::Fill(f)) => {
+                t.layer == f.layer && [t.a, t.b].iter().any(|e| pcb::inside(&f.edge, *e) || f.edge.iter().any(|s| point_to_segment(*e, s.0, s.1) < on(t.width)))
+            }
             (Thing::Fill(f), Thing::Via(v)) | (Thing::Via(v), Thing::Fill(f)) => pcb::inside(&f.edge, v.at),
             // USB-C has two pins on one pad, a chip has vias in its middle pad.
             (Thing::Pad(q), Thing::Pad(o)) => (0..2).any(|l| q.layers[l] && o.layers[l]) && q.copper.meets(o.copper),
@@ -619,7 +747,7 @@ impl Job<'_> {
                 None => islands.swap_remove(0),
             };
             let new_vias: Vec<P> = done.vias[vias..].iter().map(|v| v.at).collect();
-            let Some((path, first, last)) = self.way(&start, &islands, area, track_map, via_map, &new_vias, crowd) else {
+            let Some((path, first, last)) = self.way(net, &start, &islands, area, track_map, via_map, &new_vias, crowd) else {
                 let ends = std::iter::once(&start).chain(&islands).filter_map(|i| i.points.first()).map(|q| q.2).take(6).collect();
                 if let Ok(mut stuck) = self.stuck.lock() {
                     stuck.insert(net.to_string(), ends);
@@ -639,6 +767,7 @@ impl Job<'_> {
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn way(
         &self,
+        net: &str,
         start: &Island,
         others: &[Island],
         area: Option<usize>,
@@ -655,6 +784,12 @@ impl Job<'_> {
         };
         // Tracks on the back cut its copper area apart.
         let back = [0, if self.areas.iter().any(|a| a.1 == 1) { 5 } else { 0 }];
+        // Copper that carries much current stays whole when there is any other way.
+        let own = self.owners.iter().position(|o| o == net).map_or(0, |i| i + 1);
+        let through = |layer: usize, c: usize| {
+            let who = usize::from(self.power[layer][c]);
+            if who == 0 || who == own { 0 } else { THROUGH_POWER }
+        };
         // 0 is no goal, else one more than the place in `ends`: zeros cost no time on a large board.
         let mut goal = vec![0u32; n * 2];
         let mut ends = Vec::new();
@@ -692,13 +827,13 @@ impl Job<'_> {
                         && (!track_map[layer][to] || goal[layer * n + to] != 0)
                     {
                         let step = if k % 2 == 0 { 10 } else { 14 } + [0, 8, 24][bend];
-                        out.push(((layer * n + to) * 8 + k, step + back[layer] + crowd.cost(layer * n + to)));
+                        out.push(((layer * n + to) * 8 + k, step + back[layer] + through(layer, to) + crowd.cost(layer * n + to)));
                     }
                 }
                 let q = g.at(c);
                 let apart = self.rules.hole_to_hole + self.rules.drill;
                 if !via_map[c] && !track_map[1 - layer][c] && !new_vias.iter().any(|v| (*v - q).len() < apart) {
-                    let via = 150 + 4 * crowd.cost(2 * n + c);
+                    let via = 150 + 4 * crowd.cost(2 * n + c) + 10 * (through(0, c) + through(1, c));
                     out.extend((0..8).map(|k| (((1 - layer) * n + c) * 8 + k, via)));
                 }
             },
@@ -743,7 +878,7 @@ mod tests {
     use crate::sexpr::make;
 
     fn rules() -> Rules {
-        Rules { clearance: 0.2, width: 0.25, via: 0.6, drill: 0.3, edge: 0.3, hole: 0.25, hole_to_hole: 0.25 }
+        Rules { within: Vec::new(), clearance: 0.2, width: 0.25, via: 0.6, drill: 0.3, edge: 0.3, hole: 0.25, hole_to_hole: 0.25 }
     }
 
     fn board(more: &str) -> Node {
@@ -779,6 +914,27 @@ mod tests {
         assert!(gap(&done) >= 0.2 - 1e-6, "{}", gap(&done));
     }
 
+    /// A way with a detour and two vias, on a board with nothing between the pads.
+    #[test]
+    fn the_last_look_takes_a_detour_out_and_keeps_a_good_way() {
+        let board = board("");
+        let rules = rules();
+        let job = job(&board, &rules).unwrap();
+        let order: Vec<String> = job.pads.iter().map(|q| q.net.clone()).filter(|n| !n.is_empty()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let n = job.grid.w * job.grid.h;
+        let free = Crowd { used: vec![0; n * 3], past: vec![0; n * 3], now: 0 };
+        let good = route(&board, &[], &rules).unwrap();
+        let net = &order[0];
+        let mut long = Done { tracks: good.tracks.iter().filter(|t| t.net == *net).cloned().collect(), vias: good.vias.iter().filter(|v| v.net == *net).cloned().collect(), ..Done::default() };
+        let best = effort(&long, job.grid.step);
+        let first = long.tracks[0].clone();
+        long.tracks.push(Track { b: p(first.a.x, first.a.y + 9.0), ..first });
+        let mut ways = BTreeMap::from([(net, Some(long))]);
+        tidy(&job, &order, &Done::default(), &free, &mut ways);
+        let now = effort(ways[net].as_ref().unwrap(), job.grid.step);
+        assert!(now < best + 1.0, "{now} mm, the good way has {best} mm");
+    }
+
     #[test]
     fn a_wall_on_both_layers_is_reported_and_not_crossed() {
         let wall = "(segment (start 10 0.1) (end 10 9.9) (width 0.5) (layer \"F.Cu\") (net \"W\")) \
@@ -802,6 +958,43 @@ mod tests {
         let (tracks, _) = widen(&board, &["C".into(), "D".into()], 0.5, &rules());
         let done = Done { tracks, ..Done::default() };
         assert!(done.tracks.iter().any(|t| t.width > 0.3) && gap(&done) >= 0.2 - 1e-3, "{}", gap(&done));
+    }
+
+    #[test]
+    fn a_track_goes_around_the_power_copper_of_another_net() {
+        let zone = "(zone (net \"W\") (layer \"F.Cu\") (polygon (pts (xy 9 2) (xy 11 2) (xy 11 8) (xy 9 8))))";
+        let through = |text: &str| {
+            let done = route(&board(text), &["A".into()], &rules()).unwrap();
+            assert!(done.failed.is_empty());
+            let on = |t: &Track, i: i32| t.a + (t.b - t.a) * (f64::from(i) / 50.0);
+            let inside = |q: P| q.x > 9.05 && q.x < 10.95 && q.y > 2.05 && q.y < 7.95;
+            done.tracks.iter().any(|t| t.layer == 0 && (0..=50).any(|i| inside(on(t, i))))
+        };
+        assert!(through(""));
+        assert!(!through(zone));
+    }
+
+    #[test]
+    fn copper_tells_pieces_and_joins_end() {
+        let track = |a: f64, b: f64| format!("(segment (start {a} 5) (end {b} 5) (width 0.4) (layer \"F.Cu\") (net \"A\"))");
+        let pieces = |tracks: String| copper(&board(&tracks), "A", &rules()).unwrap().pieces.len();
+        assert_eq!(pieces(String::new()), 2);
+        assert_eq!(pieces(track(2.0, 18.0)), 1);
+        // The ends lie on each other's copper, the middles do not meet.
+        assert_eq!(pieces(track(2.0, 9.0) + &track(9.15, 18.0)), 1);
+        assert_eq!(pieces(track(2.0, 9.0) + &track(9.45, 18.0)), 2);
+    }
+
+    #[test]
+    fn a_net_stays_inside_its_space() {
+        for (top, bottom) in [(0.5, 6.5), (3.5, 9.5)] {
+            let rules = Rules { within: vec![p(0.5, top), p(19.5, top), p(19.5, bottom), p(0.5, bottom)], ..rules() };
+            let done = route(&board(""), &["A".into()], &rules).unwrap();
+            assert!(done.failed.is_empty());
+            assert!(done.tracks.iter().flat_map(|t| [t.a.y, t.b.y]).all(|y| y > top && y < bottom));
+        }
+        let rules = Rules { within: vec![p(0.5, 0.5), p(9.5, 0.5), p(9.5, 9.5), p(0.5, 9.5)], ..rules() };
+        assert_eq!(route(&board(""), &["A".into()], &rules).unwrap().failed, ["A"]);
     }
 
     #[test]

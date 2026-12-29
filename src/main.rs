@@ -8,6 +8,7 @@ mod foot;
 mod geo;
 mod kicad;
 mod library;
+mod logo;
 mod model;
 mod net;
 mod parts;
@@ -44,6 +45,7 @@ struct Tool {
 const REF: Field = ("ref", "string", true, "Name of the part, such as R1");
 const PART: Field = ("part", "string", true, "LCSC number, such as C2040");
 const AT: Field = ("at", "point", true, "[x, y] in mm, Y down");
+const BACK: Field = ("back", "boolean", false, "On the back of the board, mirrored, so that it reads right there");
 const SHEET: Field = ("sheet", "string", false, "Name of the subsheet to work on; default the first sheet");
 
 const TOOLS: &[Tool] = &[
@@ -76,9 +78,11 @@ const TOOLS: &[Tool] = &[
     Tool { name: "pcb_outline", about: "Set a rectangular board edge", project: true, changes: true, fields: &[("at", "point", false, "Corner at the top left, default [100, 100]"), ("width", "number", true, "mm"), ("height", "number", true, "mm"), ("radius", "number", false, "Round corners, mm")] },
     Tool { name: "pcb_place", about: "Move a part. Refused when it meets another part or the edge. Tracks of its nets go away", project: true, changes: true, fields: &[REF, AT, ("angle", "number", false, "Degrees against the clock"), ("over_edge", "boolean", false, "Allow a connector to stand over the edge")] },
     Tool { name: "pcb_hole", about: "Add a mounting hole", project: true, changes: true, fields: &[AT, ("size", "string", false, "M2, M2.5, M3 (default), M4 or M5")] },
-    Tool { name: "pcb_text", about: "Add a text on the front silkscreen", project: true, changes: true, fields: &[("text", "string", true, "The text"), AT, ("size", "number", false, "Height in mm, default 1")] },
+    Tool { name: "pcb_text", about: "Add a text on the silkscreen", project: true, changes: true, fields: &[("text", "string", true, "The text"), AT, ("size", "number", false, "Height in mm, default 1"), BACK] },
+    Tool { name: "pcb_logo", about: "Print a drawing on the silkscreen. The SVG must have paths only", project: true, changes: true, fields: &[("file", "string", true, "The SVG file"), AT, ("width", "number", true, "mm; 'at' is its middle"), BACK] },
     Tool { name: "pcb_area", about: "Fill a copper layer with one net, or only the shape 'points': for the power of a motor", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("layer", "string", false, "B.Cu (default) or F.Cu"), ("clearance", "number", false, "Distance to other nets, mm, default 0.3"), ("points", "points", false, "[[x, y], ...]: corners of a small area; default the whole board"), ("spokes", "boolean", false, "With 'points': a ground area in place of the one over the whole layer; pads join with spokes")] },
-    Tool { name: "pcb_route", about: "Draw the missing tracks on two layers; lists the nets that found no way", project: true, changes: true, fields: &[("nets", "strings", false, "Default: all"), ("width", "number", false, "Track width in mm, default from the project")] },
+    Tool { name: "pcb_route", about: "Draw the missing tracks on two layers; lists the nets that found no way", project: true, changes: true, fields: &[("nets", "strings", false, "Default: all"), ("width", "number", false, "Track width in mm, default from the project"), ("within", "points", false, "[[x, y], ...]: corners of the space where these nets may run, for one side of an isolated board")] },
+    Tool { name: "pcb_copper", about: "How the copper of a net hangs together: its pieces, vias and narrowest track. For supply nets: a clean check says nothing about current. Run check first, it fills the areas", project: true, changes: false, fields: &[("nets", "strings", true, "Such as [\"GND\", \"+5V\"]")] },
     Tool { name: "pcb_join", about: "Tracks between the pieces of a copper area that other tracks cut apart. The areas must be filled: run check first", project: true, changes: true, fields: &[("net", "string", true, "Such as GND")] },
     Tool { name: "pcb_track", about: "Draw one track by hand, before pcb_route: the router goes around it. Run check afterwards", project: true, changes: true, fields: &[("net", "string", true, "Such as GND"), ("points", "points", true, "[[x, y], ...]: the corners of the track"), ("layer", "string", false, "B.Cu (default) or F.Cu"), ("width", "number", false, "mm, default 0.5")] },
     Tool { name: "pcb_solid", about: "Join pads to their copper area without spokes: for power pads, or where tracks leave no room for two spokes", project: true, changes: true, fields: &[("pads", "strings", true, "Such as U5.7")] },
@@ -217,7 +221,9 @@ fn footprint_copy(project: &Project, a: &Args) -> Res<Value> {
     if let Some(height) = a.number("height") {
         let lines = node.items().iter().filter(|n| n.value("layer") == "F.Fab" && matches!(n.head(), "fp_line" | "fp_rect"));
         let ends = lines.flat_map(|n| ["start", "end"].map(|e| n.get(e).map_or(p(0.0, 0.0), |q| p(q.num(1), q.num(2)))));
-        let body = geo::Rect::around(ends).ok_or(format!("{from} has no body on F.Fab"))?;
+        let shapes = node.items().iter().filter(|n| n.is("fp_poly") && n.value("layer") == "F.Fab").filter_map(|n| n.get("pts"));
+        let corners = shapes.flat_map(|n| n.all("xy").map(|q| p(q.num(1), q.num(2))).collect::<Vec<_>>());
+        let body = geo::Rect::around(ends.chain(corners)).ok_or(format!("{from} has no body on F.Fab"))?;
         let shape = foot::Foot { name: from.clone(), about: String::new(), tags: String::new(), pads: foot::read(&node), body, thermal: None, model: None };
         let dir = project.dir.join("3d");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -354,9 +360,11 @@ fn call(name: &str, input: Value) -> Res<Value> {
         ),
         "pcb_place" => pcb::place(&project, &a.need("ref"), at.unwrap_or(p(0.0, 0.0)), a.number("angle").unwrap_or(0.0), a.flag("over_edge")),
         "pcb_hole" => pcb::hole(&project, at.unwrap_or(p(0.0, 0.0)), a.text("size").as_deref().unwrap_or("M3")),
-        "pcb_text" => pcb::text(&project, &a.need("text"), at.unwrap_or(p(0.0, 0.0)), a.number("size").unwrap_or(1.0)),
+        "pcb_text" => pcb::text(&project, &a.need("text"), at.unwrap_or(p(0.0, 0.0)), a.number("size").unwrap_or(1.0), a.flag("back")),
+        "pcb_logo" => pcb::logo(&project, &a.need("file"), at.unwrap_or(p(0.0, 0.0)), a.number("width").unwrap_or(0.0), a.flag("back")),
         "pcb_area" => pcb::area(&project, &a.need("net"), a.text("layer").as_deref().unwrap_or("B.Cu"), a.number("clearance").unwrap_or(0.3), &a.points("points"), a.flag("spokes")),
-        "pcb_route" => pcb::route(&project, &a.texts("nets"), a.number("width")),
+        "pcb_route" => pcb::route(&project, &a.texts("nets"), a.number("width"), a.points("within")),
+        "pcb_copper" => pcb::copper(&project, &a.texts("nets")),
         "pcb_join" => pcb::join(&project, &a.need("net")),
         "pcb_track" => pcb::track(&project, &a.need("net"), a.text("layer").as_deref().unwrap_or("B.Cu"), a.number("width").unwrap_or(0.5), &a.points("points")),
         "pcb_solid" => pcb::solid(&project, &a.texts("pads")),

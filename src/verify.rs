@@ -36,7 +36,6 @@ fn cover(a: Rect, b: Rect) -> f64 {
 pub struct Match {
     pub good: bool,
     /// Turn of the second footprint, against the clock, that lays it on the first one.
-    pub angle: f64,
     pub report: Value,
 }
 
@@ -47,7 +46,7 @@ pub fn footprints(first: &[Pad], second: &[Pad]) -> Match {
     let (only_a, only_b) = (only(&a, &b), only(&b, &a));
     let same: Vec<&String> = a.keys().filter(|k| b.contains_key(*k)).collect();
     if same.is_empty() {
-        return Match { good: false, angle: 0.0, report: json!({ "same": false, "why": "no pad number is in both", "only_first": only_a, "only_second": only_b }) };
+        return Match { good: false, report: json!({ "same": false, "why": "no pad number is in both", "only_first": only_a, "only_second": only_b }) };
     }
     let count = same.len() as f64;
     let best = [0.0, 90.0, 180.0, 270.0]
@@ -90,7 +89,7 @@ pub fn footprints(first: &[Pad], second: &[Pad]) -> Match {
         report["only_second"] = json!(only_b);
         report["pad_on_a_strange_pin"] = json!(crossed);
     }
-    Match { good, angle, report }
+    Match { good, report }
 }
 
 fn round(v: f64) -> f64 {
@@ -155,7 +154,7 @@ mod tests {
         let turned: Vec<Pad> = f.iter().cloned().map(|mut q| { q.at = q.at.rot(90.0) + p(3.0, 1.0); q.angle = 90.0; q }).collect();
         assert!((middle(&turned) - p(3.0, 1.0)).len() < 1e-6);
         let m = footprints(&f, &turned);
-        assert!(m.good && m.angle == 270.0, "{}", m.report);
+        assert!(m.good && m.report["turned"] == 270.0, "{}", m.report);
         let mirrored: Vec<Pad> = f.iter().cloned().map(|mut q| { q.at.x = -q.at.x; q }).collect();
         assert!(!footprints(&f, &mirrored).good);
         assert!(same_name("GPIO0", "IO0") && same_name("~{RUN}", "RUN") && !same_name("SDA", "SCL") && same_name("D+", "DP1") && !same_name("D+", "DN1"));

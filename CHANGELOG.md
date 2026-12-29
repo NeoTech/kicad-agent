@@ -1,5 +1,27 @@
 # Changes
 
+## 0.2.0
+
+New:
+
+- `pcb_copper` tells for a net in how many pieces its copper is, with its vias and its narrowest track. A clean check of KiCad says nothing about current.
+- `pcb_logo` prints an SVG drawing on the board, `pcb_text` also prints on the back.
+- `pcb_route` takes `within`: the space where the tracks of these nets may run, for one side of an isolated board.
+
+Better:
+
+- `pcb_route` goes on after the first full result, stops when nothing gets better, and draws shorter tracks with fewer vias.
+- It keeps other nets out of small copper areas, so supplies stay wide.
+- `pcb_stitch` keeps away from the areas of other nets.
+- Set `KICAD_AGENT_TRACE=1` to see the rounds.
+
+Repaired:
+
+- `pcb_join` ran without end when a track stopped exactly at the edge of an area.
+- Tracks whose ends lie on each other count as joined, as in KiCad.
+- `pictures` loads the bodies of parts that come from the libraries of KiCad, and names those that it could not get.
+- `footprint_copy` with `height` also makes a body when KiCad draws the outline as one shape.
+
 ## 0.1.0
 
 First release.

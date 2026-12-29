@@ -139,6 +139,10 @@ pub fn edge(board: &Node) -> Vec<(P, P)> {
     out
 }
 
+pub fn ring(corners: &[P]) -> Vec<(P, P)> {
+    (0..corners.len()).map(|i| (corners[i], corners[(i + 1) % corners.len()])).collect()
+}
+
 pub fn inside(edge: &[(P, P)], q: P) -> bool {
     edge.iter().filter(|(a, b)| (a.y > q.y) != (b.y > q.y) && q.x < (b.x - a.x) * (q.y - a.y) / (b.y - a.y) + a.x).count() % 2 == 1
 }
@@ -481,6 +485,7 @@ fn tidy_texts(board: &mut Node) {
         board.items().iter().enumerate().filter(|(_, n)| n.is("footprint")).map(|(i, f)| (i, courtyard(f))).collect();
     let mut texts: Vec<Rect> = board
         .all("gr_text")
+        .filter(|t| !t.value("layer").starts_with("B."))
         .map(|t| text_box(t.arg(1), p(t.at().0, t.at().1), t.get("effects").and_then(|e| e.get("font")).and_then(|f| f.get("size")).map_or(1.0, |s| s.num(1))))
         .collect();
     for &(i, space) in &spaces {
@@ -525,7 +530,15 @@ fn text_box(text: &str, at: P, size: f64) -> Rect {
     Rect { a: at - half, b: at + half }
 }
 
-pub fn text(project: &Project, text: &str, at: P, size: f64) -> Res<Value> {
+/// What print on the back must not cover: the holes with copper, and their pads.
+fn in_the_way(board: &Node, here: Rect, back: bool) -> Option<String> {
+    if !back {
+        return board.all("footprint").find(|f| courtyard(f).meets(here)).map(|f| f.property("Reference").to_string());
+    }
+    board.all("footprint").find(|f| pads(f).iter().any(|q| (q.layers[1] || q.hole > 0.0) && q.copper.meets(here))).map(|f| f.property("Reference").to_string())
+}
+
+pub fn text(project: &Project, text: &str, at: P, size: f64, back: bool) -> Res<Value> {
     if text.is_empty() || !(0.8..=20.0).contains(&size) {
         return Err("text: not empty; size: 0.8 to 20 mm".into());
     }
@@ -535,16 +548,50 @@ pub fn text(project: &Project, text: &str, at: P, size: f64) -> Res<Value> {
     if !edge.is_empty() && !fits(&edge, here) {
         return Err("the text would go over the board edge".into());
     }
-    if let Some(f) = board.all("footprint").find(|f| courtyard(f).meets(here)) {
-        return Err(format!("the text would cover {}", f.property("Reference")));
+    if let Some(part) = in_the_way(&board, here, back) {
+        return Err(format!("the text would cover {part}"));
     }
+    let (layer, mirror) = if back { ("B.SilkS", " (justify mirror)") } else { ("F.SilkS", "") };
     insert(&mut board, make(&format!(
-        "(gr_text {} (at {} {} 0) (layer \"F.SilkS\") (uuid \"{}\") (effects (font (size {size} {size}) (thickness {}))))",
+        "(gr_text {} (at {} {} 0) (layer \"{layer}\") (uuid \"{}\") (effects (font (size {size} {size}) (thickness {})){mirror}))",
         quote(text), num(at.x), num(at.y), uuid(), num(size * 0.15)
     )));
     tidy_texts(&mut board);
     project.save("kicad_pcb", &board)?;
     Ok(json!({ "text": text, "space": [[here.a.x, here.a.y], [here.b.x, here.b.y]] }))
+}
+
+/// Print the shapes of an SVG, `width` mm wide, with its middle at `at`. On the back it is mirrored, so that it reads right there.
+pub fn logo(project: &Project, file: &str, at: P, width: f64, back: bool) -> Res<Value> {
+    if !(2.0..=300.0).contains(&width) {
+        return Err("width: 2 to 300 mm".into());
+    }
+    let svg = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let paths = crate::logo::read(&svg)?;
+    let all = Rect::around(paths.iter().flatten().flatten().copied()).ok_or("the drawing is empty")?;
+    let scale = width / (all.b.x - all.a.x).max(1e-9);
+    let half = (all.b - all.a) * (scale / 2.0);
+    let here = Rect { a: at - half, b: at + half };
+    let mut board = project.load("kicad_pcb")?;
+    let edge = edge(&board);
+    if !edge.is_empty() && !fits(&edge, here) {
+        return Err("the drawing would go over the board edge".into());
+    }
+    if let Some(part) = in_the_way(&board, here, back) {
+        return Err(format!("the drawing would cover {part}"));
+    }
+    let (layer, turn) = if back { ("B.SilkS", -1.0) } else { ("F.SilkS", 1.0) };
+    let mut count = 0;
+    for shape in paths.iter().flat_map(|s| crate::logo::solid(s)) {
+        let points: String = shape.iter().map(|q| {
+            let q = (*q - all.centre()) * scale;
+            format!("(xy {} {})", num(at.x + q.x * turn), num(at.y + q.y))
+        }).collect();
+        insert(&mut board, make(&format!("(gr_poly (pts {points}) (stroke (width 0) (type solid)) (fill yes) (layer \"{layer}\") (uuid \"{}\"))", uuid())));
+        count += 1;
+    }
+    project.save("kicad_pcb", &board)?;
+    Ok(json!({ "shapes": count, "layer": layer, "space": [[here.a.x, here.a.y], [here.b.x, here.b.y]] }))
 }
 
 /// A mounting hole that only the board knows.
@@ -637,10 +684,14 @@ pub fn unroute(project: &Project, nets: &[String]) -> Res<Value> {
     Ok(json!({ "tracks_removed": before - board.items().len() }))
 }
 
-pub fn route(project: &Project, nets: &[String], width: Option<f64>) -> Res<Value> {
+pub fn route(project: &Project, nets: &[String], width: Option<f64>, within: Vec<P>) -> Res<Value> {
     let mut board = project.load("kicad_pcb")?;
     let names = nets.iter().map(|n| known_net(project, &board, n)).collect::<Res<Vec<_>>>()?;
-    let rules = crate::route::Rules::read(&project.settings()?, width)?;
+    let mut rules = crate::route::Rules::read(&project.settings()?, width)?;
+    if !within.is_empty() && (within.len() < 3 || names.is_empty()) {
+        return Err("within: three corners or more, together with 'nets'".into());
+    }
+    rules.within = within;
     let done = crate::route::route(&board, &names, &rules)?;
     done.tracks.iter().for_each(|t| insert(&mut board, segment(t)));
     done.vias.iter().for_each(|v| insert(&mut board, via(&v.net, v.at, &rules)));
@@ -679,6 +730,22 @@ fn via(net: &str, at: P, rules: &crate::route::Rules) -> Node {
         "(via (at {} {}) (size {}) (drill {}) (layers \"F.Cu\" \"B.Cu\") (net {}) (uuid \"{}\"))",
         num(at.x), num(at.y), num(rules.via), num(rules.drill), quote(net), uuid()
     ))
+}
+
+/// Supply nets need more than a clean check: one piece, enough vias, wide tracks.
+pub fn copper(project: &Project, nets: &[String]) -> Res<Value> {
+    let board = project.load("kicad_pcb")?;
+    let rules = crate::route::Rules::read(&project.settings()?, None)?;
+    let nets = nets.iter().map(|n| known_net(project, &board, n)).collect::<Res<Vec<_>>>()?;
+    nets.iter()
+        .map(|net| {
+            let c = crate::route::copper(&board, net, &rules)?;
+            let pieces: Vec<_> = c.pieces.iter().map(|(pads, q)| json!({ "pads": pads, "at": [q.x, q.y] })).collect();
+            let narrowest = c.narrowest.map(|(w, q)| json!({ "width": w, "at": [q.x, q.y] }));
+            Ok(json!({ "net": net, "one_piece": pieces.len() < 2, "pieces": pieces, "loose": c.loose, "vias": c.vias, "track_mm": (c.length * 10.0).round() / 10.0, "narrowest": narrowest }))
+        })
+        .collect::<Res<Vec<_>>>()
+        .map(Value::from)
 }
 
 pub fn join(project: &Project, net: &str) -> Res<Value> {
@@ -727,20 +794,25 @@ pub fn solid(project: &Project, names: &[String]) -> Res<Value> {
 }
 
 pub fn stitch(project: &Project, net: &str, pitch: f64) -> Res<Value> {
-    if !(2.0..=50.0).contains(&pitch) {
-        return Err("pitch: 2 to 50 mm".into());
+    if !(0.7..=50.0).contains(&pitch) {
+        return Err("pitch: 0.7 to 50 mm".into());
     }
     let mut board = project.load("kicad_pcb")?;
     let net = known_net(project, &board, net)?;
     let rules = crate::route::Rules::read(&project.settings()?, None)?;
-    let shapes = |layer: &str| -> Vec<Vec<(P, P)>> {
-        board.all("zone").filter(|z| z.value("net") == net && z.value("layer") == layer).filter_map(|z| {
+    let outline = |z: &Node| -> Option<Vec<(P, P)>> {
             let q: Vec<P> = z.get("polygon")?.get("pts")?.all("xy").map(|c| p(c.num(1), c.num(2))).collect();
             Some((0..q.len()).map(|i| (q[i], q[(i + 1) % q.len()])).collect())
-        }).collect()
     };
+    let shapes = |layer: &str| -> Vec<Vec<(P, P)>> {
+        board.all("zone").filter(|z| z.value("net") == net && z.value("layer") == layer).filter_map(outline).collect()
+    };
+    // Small areas of other nets lie over the area of this one: a via there joins nothing and makes a hole in them.
+    let edges = edge(&board);
+    let others: Vec<Vec<(P, P)>> = board.all("zone").filter(|z| z.value("net") != net && !whole(z, &edges)).filter_map(outline).collect();
+    let free = |q: P| !others.iter().any(|o| inside(o, q) || edge_distance(o, q) < rules.via / 2.0 + rules.clearance);
     let sides = [shapes("F.Cu"), shapes("B.Cu")];
-    let in_both = |q: P| sides.iter().all(|s| s.iter().any(|edge| inside(edge, q) && edge_distance(edge, q) > rules.via / 2.0));
+    let in_both = |q: P| free(q) && sides.iter().all(|s| s.iter().any(|edge| inside(edge, q) && edge_distance(edge, q) > rules.via / 2.0));
     let vias: Vec<_> = crate::route::stitch(&board, &net, pitch, &rules)?.into_iter().filter(|v| in_both(v.at)).collect();
     // A via of an earlier call that has no area on one side now, and no track, joins nothing.
     let ends: Vec<P> = board.all("segment").filter(|s| s.value("net") == net)

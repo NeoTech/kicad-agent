@@ -1,6 +1,6 @@
 //! Points in millimetres. X to the right, Y down, angles in degrees against the clock, as on a KiCad sheet.
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct P {
     pub x: f64,
     pub y: f64,

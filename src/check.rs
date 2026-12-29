@@ -106,13 +106,26 @@ pub fn pictures(project: &Project) -> Res<Value> {
     let mut out = vec!["pictures/schematic.pdf", "pictures/schematic-svg/"];
     kicad::run(&project.dir, &["sch", "export", "pdf", "-o", out[0], &sheet])?;
     kicad::run(&project.dir, &["sch", "export", "svg", "-o", out[1], &sheet])?;
-    if project.load("kicad_pcb")?.all("footprint").next().is_some_and(|f: &Node| !f.items().is_empty()) {
+    let layout = project.load("kicad_pcb")?;
+    let mut without_body = Vec::new();
+    if layout.all("footprint").next().is_some_and(|f: &Node| !f.items().is_empty()) {
+        for name in own_bodies(&layout) {
+            if crate::model::official(&name).is_err() {
+                without_body.push(name);
+            }
+        }
         for (side, file) in [("top", "pictures/top.png"), ("bottom", "pictures/bottom.png")] {
             kicad::run(&project.dir, &["pcb", "render", "--side", side, "--quality", "high", "-w", "1600", "--height", "1200", "-o", file, &board])?;
             out.push(file);
         }
     }
-    Ok(json!({ "files": out }))
+    Ok(json!({ "files": out, "without_body": without_body }))
+}
+
+/// The bodies of the board that come with KiCad, each one time.
+fn own_bodies(board: &Node) -> std::collections::BTreeSet<String> {
+    let models = board.all("footprint").flat_map(|f| f.all("model"));
+    models.map(|m| m.arg(1).to_string()).filter(|m| m.starts_with("${KICAD10_3DMODEL_DIR}/")).collect()
 }
 
 /// The two files that JLCPCB wants for assembly. Gives the parts that have no order number.
@@ -149,4 +162,17 @@ fn jlcpcb(project: &Project) -> Res<Vec<String>> {
         std::fs::write(project.dir.join("fab").join(name), text).map_err(|e| e.to_string())?;
     }
     Ok(missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bodies_of_kicad_are_listed_once_and_own_ones_are_not() {
+        let part = |path: &str| format!("(footprint \"x\" (model \"{path}\"))");
+        let (own, kicad) = ("${KIPRJMOD}/parts.3dshapes/a.step", "${KICAD10_3DMODEL_DIR}/Lib.3dshapes/b.step");
+        let board = crate::sexpr::parse(&format!("(kicad_pcb {} {} {})", part(kicad), part(own), part(kicad))).unwrap();
+        assert_eq!(own_bodies(&board).into_iter().collect::<Vec<_>>(), [kicad]);
+    }
 }

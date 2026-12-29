@@ -78,6 +78,7 @@ All are environment variables, and none is needed.
 | `KICAD_AGENT_IMAGE` | other Docker image, default `kicad/kicad:10.0.9` |
 | `KICAD_AGENT_SHARE` | folder with the KiCad libraries (`symbols/`, `footprints/`, `template/`) |
 | `KICAD_AGENT_CACHE` | downloads and libraries, default `~/.cache/kicad-agent` |
+| `KICAD_AGENT_TRACE` | set to `1`: the router tells each round on standard error |
 | `MOUSER_API_KEY`, `DIGIKEY_CLIENT_ID`, `DIGIKEY_CLIENT_SECRET` | search there too |
 
 ## Limits

@@ -19,9 +19,7 @@ pub struct Body {
 }
 
 pub struct Part {
-    pub title: String,
     pub letter: String,
-    pub datasheet: String,
     pub package: String,
     pub pins: Vec<Pin>,
     pub foot: Foot,
@@ -200,8 +198,7 @@ pub fn read(answer: &Value) -> Res<Part> {
         .next();
     let foot = Foot { name: clean(&package), about: format!("{package}; source: {SOURCE}"), tags: "EasyEDA".into(), pads, body: area, thermal, model: None };
     let letter = para["pre"].as_str().unwrap_or("U").trim_end_matches('?').to_string();
-    let datasheet = [&para["link"], &r["lcsc"]["url"]].iter().find_map(|v| v.as_str().filter(|s| s.starts_with("http"))).unwrap_or("").to_string();
-    Ok(Part { title, letter, datasheet, package, pins: pins.into_iter().map(|q| q.2).collect(), foot, body })
+    Ok(Part { letter, package, pins: pins.into_iter().map(|q| q.2).collect(), foot, body })
 }
 
 /// A name that is good as a file name on every system.
