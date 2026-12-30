@@ -345,7 +345,12 @@ fn sch_add(project: &Project, a: &Args) -> Res<Value> {
     new.footprint = new.footprint.or(Some(text(&record["footprint"]["id"])));
     // A part that came in before can still have a symbol that lacks pins.
     let footprint = text(&json!(new.footprint));
-    parts::without_pin(&new.symbol, &library::symbol(&new.symbol)?, &library::footprint(&footprint)?)?;
+    let symbol = library::symbol(&new.symbol)?;
+    parts::without_pin(&new.symbol, &symbol, &library::footprint(&footprint)?)?;
+    let pins = library::pins(&symbol, 1);
+    if parts::reversed(&footprint, pins.iter().map(|q| (q.number.as_str(), q.name.as_str()))) {
+        return Err(format!("{} has not the cathode (or plus) on pin 1, as {footprint} has it on pad 1; run part_add with {part} again", new.symbol));
+    }
     new.value = new.value.or(Some(text(&record["mpn"])));
     let mut out = sch::add(project, &new)?;
     let mut fields = Map::new();

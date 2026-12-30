@@ -92,6 +92,29 @@ pub fn footprints(first: &[Pad], second: &[Pad]) -> Match {
     Match { good, report }
 }
 
+/// The pads lie at the same places but carry other numbers, such as a transistor with another order of pins.
+pub fn other_numbers(first: &[Pad], second: &[Pad]) -> bool {
+    let (a, b) = (boxes(first), boxes(second));
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mean = |r: &[(&String, Rect)]| r.iter().fold(p(0.0, 0.0), |s, q| s + q.1.centre()) * (1.0 / r.len() as f64);
+    let mut other = false;
+    for angle in [0.0, 90.0, 180.0, 270.0] {
+        let a: Vec<(&String, Rect)> = a.iter().map(|q| (q.0, *q.1)).collect();
+        let b: Vec<(&String, Rect)> = b.iter().map(|q| (q.0, turn(*q.1, angle))).collect();
+        let shift = mean(&a) - mean(&b);
+        let on = |x: Rect, y: Rect| cover(x, Rect { a: y.a + shift, b: y.b + shift }) >= 0.7;
+        if a.iter().all(|x| b.iter().filter(|y| on(x.1, y.1)).count() == 1) {
+            if a.iter().all(|x| b.iter().any(|y| x.0 == y.0 && on(x.1, y.1))) {
+                return false;
+            }
+            other = true;
+        }
+    }
+    other
+}
+
 fn round(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
@@ -146,6 +169,19 @@ mod tests {
             { "number": "1", "at": [-3.15, -2.3], "size": [2, 1.5] }, { "number": "2", "at": [-3.15, 0], "size": [2, 1.5] },
             { "number": "3", "at": [-3.15, 2.3], "size": [2, 1.5] }, { "number": "2", "at": [3.15, 0], "size": [2, 3.8] }] })).unwrap().pads;
         assert!(footprints(&f, &f).good);
+    }
+
+    #[test]
+    fn another_order_of_pins_is_seen() {
+        let three = |n: [&str; 3]| {
+            let at = [p(-0.94, -0.95), p(-0.94, 0.95), p(0.94, 0.0)];
+            n.iter().zip(at).map(|(n, at)| Pad::smd(*n, at, p(1.0, 0.6))).collect::<Vec<_>>()
+        };
+        let kicad = three(["1", "2", "3"]);
+        for order in [["2", "1", "3"], ["3", "2", "1"], ["2", "3", "1"]] {
+            assert!(!footprints(&kicad, &three(order)).good && other_numbers(&kicad, &three(order)), "{order:?}");
+        }
+        assert!(!other_numbers(&kicad, &kicad));
     }
 
     #[test]

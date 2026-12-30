@@ -6,7 +6,7 @@ use crate::sexpr::Node;
 use crate::{Res, easyeda, library, model, net, symbol, verify};
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 const DATABASE: &str = "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components.sqlite3";
@@ -237,6 +237,10 @@ fn names(symbol: &Node) -> Vec<(String, String)> {
     (1..=library::units(symbol)).flat_map(|u| library::pins(symbol, u)).map(|q| (q.number, q.name)).collect()
 }
 
+fn borrowed(pins: &[(String, String)]) -> impl Iterator<Item = (&str, &str)> {
+    pins.iter().map(|q| (q.0.as_str(), q.1.as_str()))
+}
+
 fn plain(s: &str) -> String {
     s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_uppercase()
 }
@@ -403,8 +407,9 @@ pub fn add(project: &Project, part: &str, wish: &Wish) -> Res<Value> {
         }
         (None, None) => return Err("no symbol".into()),
     };
-    let node = library::symbol(&symbol_id)?;
-    let mine = names(&node);
+    let mut symbol_id = symbol_id;
+    let mut node = library::symbol(&symbol_id)?;
+    let mut mine = names(&node);
     let mut pin_check = Value::Null;
     if let Some(d) = theirs.as_ref().filter(|_| symbol_from != "EasyEDA pin list") {
         let other: Vec<(String, String)> = d.pins.iter().map(|q| (q.number.clone(), q.name.clone())).collect();
@@ -423,6 +428,10 @@ pub fn add(project: &Project, part: &str, wish: &Wish) -> Res<Value> {
         match &foot_id {
             Some(id) => {
                 let m = compare(id).ok_or(format!("there is no footprint {id}"))?;
+                // The pins of a symbol that was not given are numbered as the shop numbers its pads.
+                if !m.good && wish.symbol.is_none() && verify::other_numbers(&foot::read(&library::footprint(id)?), &d.foot.pads) {
+                    return Err(format!("{id} has its pads where EasyEDA has them, but with other numbers, so {symbol_id} would join the wrong pins; give a 'symbol' with the numbers of this footprint too, after you read the datasheet"));
+                }
                 if !m.good {
                     notes.push(format!("the pads of {id} and of EasyEDA are not the same; read the datasheet"));
                 }
@@ -452,6 +461,33 @@ pub fn add(project: &Project, part: &str, wish: &Wish) -> Res<Value> {
                     }
                 }
             }
+        }
+    }
+    // A diode or a capacitor turned round looks the same by its pads: the names of its pins tell it.
+    if let Some(id) = &foot_id {
+        if reversed(id, borrowed(&mine)) {
+            let other = theirs.as_ref().filter(|_| symbol_from != "given").and_then(|d| renumbered(&d.pins).map(|q| (d, q)));
+            let Some((d, list)) = other else {
+                return Err(format!("{symbol_id} does not have its cathode (or plus) on pin 1, as {id} has it on pad 1; the part would be mounted the wrong way round: give a 'symbol' that fits"));
+            };
+            // Its own name: a sheet keeps the old symbol of parts that are there already.
+            let name = format!("{}_pin1", easyeda::clean(&mpn));
+            let about = format!("{}; pins numbered as {id}; pins: {}", text("about"), easyeda::SOURCE);
+            let drawn = symbol::write(&symbol::About { name: &name, letter: &d.letter, about: &about, datasheet: &text("datasheet"), footprint: "" }, &list)?;
+            symbol_id = library::put_symbol(&project.dir, drawn)?;
+            node = library::symbol(&symbol_id)?;
+            mine = names(&node);
+            (symbol_from, pin_check) = ("EasyEDA pin list", Value::Null);
+            notes.push(format!("EasyEDA numbers the two pins the other way round than {id}: {symbol_id} has the numbers of the footprint"));
+        }
+    } else if let (Some(d), "given") = (&theirs, symbol_from) {
+        // The footprint of the shop has the numbers of the shop.
+        let a = ends(borrowed(&mine));
+        let b = ends(d.pins.iter().map(|q| (q.number.as_str(), q.name.as_str())));
+        if let (Some(a), Some(b)) = (a, b)
+            && a != b
+        {
+            return Err(format!("{symbol_id} numbers its two pins the other way round than the footprint of EasyEDA: give a 'footprint' that fits, or no 'symbol'"));
         }
     }
     let height = wish.height.or_else(|| theirs.as_ref().and_then(|d| height_in(&d.body.as_ref()?.title)));
@@ -522,6 +558,31 @@ pub fn add(project: &Project, part: &str, wish: &Wish) -> Res<Value> {
     Ok(out)
 }
 
+/// The pad numbers of the two ends of a polar part: cathode and anode, or plus and minus.
+pub fn ends<'a>(pins: impl Iterator<Item = (&'a str, &'a str)>) -> Option<[String; 2]> {
+    let pins: BTreeMap<&str, String> = pins.map(|(number, name)| (number, name.to_uppercase())).collect();
+    let find = |names: &[&str]| pins.iter().find(|q| names.contains(&q.1.as_str())).map(|q| q.0.to_string());
+    let pair = |a: &[&str], b: &[&str]| Some([find(a)?, find(b)?]);
+    if pins.len() != 2 {
+        return None;
+    }
+    pair(&["K", "C", "CATHODE"], &["A", "ANODE"]).or_else(|| pair(&["+"], &["-"]))
+}
+
+/// In KiCad's footprints of diodes, LEDs and polar capacitors pad 1 is the cathode or the plus. True when
+/// these pins of such a footprint have it the other way round.
+pub fn reversed<'a>(footprint: &str, pins: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    let name = footprint.rsplit(':').next().unwrap_or(footprint);
+    ["D_", "LED_", "CP_"].iter().any(|s| name.starts_with(s)) && ends(pins).is_some_and(|e| e[0] != "1")
+}
+
+/// The shop's pins with the numbers of such a footprint.
+fn renumbered(pins: &[symbol::Pin]) -> Option<Vec<symbol::Pin>> {
+    let ends = ends(pins.iter().map(|q| (q.number.as_str(), q.name.as_str())))?;
+    let number = |old: &str| if old == ends[0] { "1" } else { "2" };
+    Some(pins.iter().map(|q| symbol::Pin { number: number(&q.number).into(), ..q.clone() }).collect())
+}
+
 /// A shield or a mounting pad, by its number.
 fn mechanical(pad: &str) -> bool {
     ["MP", "MH", "SH", "SHIELD"].contains(&pad.to_uppercase().trim_end_matches(|c: char| c.is_ascii_digit()))
@@ -578,6 +639,20 @@ pub fn unchecked(project: &Project) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_led_gets_the_numbers_of_the_footprint_of_kicad() {
+        let led = |names: [&str; 2]| symbol::from_json(&[json!({ "number": 1, "name": names[0] }), json!({ "number": 2, "name": names[1] })]).unwrap();
+        let tell = |pins: &[symbol::Pin], footprint: &str| reversed(footprint, pins.iter().map(|q| (q.number.as_str(), q.name.as_str())));
+        let (anode_first, cathode_first) = (led(["A", "K"]), led(["K", "A"]));
+        assert!(tell(&anode_first, "LED_SMD:LED_0603_1608Metric") && !tell(&cathode_first, "LED_SMD:LED_0603_1608Metric"));
+        // The shop's own footprint has no such rule.
+        assert!(!tell(&anode_first, "parts:LED-SMD_L1.6-W0.8"));
+        assert!(tell(&led(["-", "+"]), "Capacitor_SMD:CP_Elec_6.3x7.7") && !tell(&led(["~", "~"]), "Diode_SMD:D_SMA"));
+        let new = renumbered(&anode_first).unwrap();
+        assert_eq!(new.iter().map(|q| (q.number.as_str(), q.name.as_str())).collect::<Vec<_>>(), [("2", "A"), ("1", "K")]);
+        assert!(!tell(&new, "LED_SMD:LED_0603_1608Metric"));
+    }
 
     #[test]
     fn a_pad_without_a_pin_is_refused_unless_it_is_mechanical() {
