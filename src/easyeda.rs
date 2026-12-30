@@ -24,6 +24,8 @@ pub struct Part {
     pub pins: Vec<Pin>,
     pub foot: Foot,
     pub body: Option<Body>,
+    /// The origin of the drawing from the middle of the pads: the shop places a part by it.
+    pub origin: P,
 }
 
 fn n(text: Option<&&str>) -> f64 {
@@ -104,13 +106,10 @@ fn pad(text: &str, zero: P) -> Res<Pad> {
     Ok(out)
 }
 
-/// `answer` is the reply of the library for one part.
-pub fn read(answer: &Value) -> Res<Part> {
-    let r = &answer["result"];
-    let title = r["title"].as_str().filter(|t| !t.is_empty()).ok_or("EasyEDA has no drawing of this part")?.to_string();
-    let para = &r["dataStr"]["head"]["c_para"];
+/// The pins of one unit, from the top left.
+fn unit_pins(unit: &Value) -> Res<Vec<Pin>> {
     let mut pins: Vec<(f64, f64, Pin)> = Vec::new();
-    for shape in r["dataStr"]["shape"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s| s.starts_with("P~")) {
+    for shape in unit["dataStr"]["shape"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s| s.starts_with("P~")) {
         let groups: Vec<Vec<&str>> = shape.split("^^").map(|g| g.split('~').collect()).collect();
         let head = groups.first().ok_or("pin without data")?;
         let text = |g: usize| groups.get(g).and_then(|g| g.get(4)).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
@@ -137,6 +136,20 @@ pub fn read(answer: &Value) -> Res<Part> {
         let (a, b) = (key(a), key(b));
         a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
     });
+    Ok(pins.into_iter().map(|q| q.2).collect())
+}
+
+/// `answer` is the reply of the library for one part.
+pub fn read(answer: &Value) -> Res<Part> {
+    let r = &answer["result"];
+    let title = r["title"].as_str().filter(|t| !t.is_empty()).ok_or("EasyEDA has no drawing of this part")?.to_string();
+    let para = &r["dataStr"]["head"]["c_para"];
+    // A symbol with several units, such as four comparators, has one drawing of pins for each unit.
+    let units = r["subparts"].as_array().filter(|u| !u.is_empty()).map_or_else(|| vec![r], |u| u.iter().collect());
+    let mut pins = Vec::new();
+    for unit in units {
+        pins.extend(unit_pins(unit)?);
+    }
 
     let detail = &r["packageDetail"];
     let data = &detail["dataStr"];
@@ -198,7 +211,7 @@ pub fn read(answer: &Value) -> Res<Part> {
         .next();
     let foot = Foot { name: clean(&package), about: format!("{package}; source: {SOURCE}"), tags: "EasyEDA".into(), pads, body: area, thermal, model: None };
     let letter = para["pre"].as_str().unwrap_or("U").trim_end_matches('?').to_string();
-    Ok(Part { letter, package, pins: pins.into_iter().map(|q| q.2).collect(), foot, body })
+    Ok(Part { letter, package, pins, foot, body, origin: copper * -1.0 })
 }
 
 /// A name that is good as a file name on every system.
@@ -209,6 +222,21 @@ pub fn clean(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pins_of_all_units_arrive() {
+        let pin = |n: u32| format!("P~show~0~{n}~360~{}~180~gge~0^^0^^0^^0~0~0~0~P{n}", 290 + n);
+        let unit = |n: &[u32]| serde_json::json!({ "dataStr": { "shape": n.iter().map(|n| pin(*n)).collect::<Vec<_>>() } });
+        let pad = |n: u32| format!("PAD~RECT~{}~3000~4~4~1~~{n}~0~~0~x~0~~Y", 4000 + 10 * n);
+        let answer = serde_json::json!({ "result": {
+            "title": "X", "dataStr": { "head": {}, "shape": [] }, "subparts": [unit(&[1, 2]), unit(&[3])],
+            "packageDetail": { "dataStr": { "head": { "x": 4000, "y": 3000 }, "shape": [pad(1), pad(2), pad(3)] } },
+        }});
+        let part = read(&answer).unwrap();
+        assert_eq!(part.pins.iter().map(|q| q.number.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+        // The pads are moved to their middle; the origin of the drawing stays known.
+        assert!((part.origin - p(-20.0 * UNIT, 0.0)).len() < 1e-6, "{:?}", part.origin);
+    }
 
     #[test]
     fn pads_of_every_kind() {

@@ -1,9 +1,8 @@
 //! The checks and exports of KiCad.
 
-use std::collections::BTreeMap;
 use crate::project::Project;
 use crate::sexpr::Node;
-use crate::{Res, kicad, pcb};
+use crate::{Res, kicad, pcb, shop};
 use serde_json::{Value, json};
 use std::io::Write;
 
@@ -93,12 +92,13 @@ pub fn export(project: &Project) -> Res<Value> {
         zip.write_all(&std::fs::read(gerbers.join(name)).map_err(io)?).map_err(io)?;
     }
     zip.finish().map_err(|e| e.to_string())?;
-    let missing = jlcpcb(project)?;
+    let order = jlcpcb(project)?;
     Ok(json!({
         "zip": zip_name, "gerbers": names, "places": "fab/places.csv", "parts": "fab/parts.csv",
-        "jlcpcb": ["fab/jlcpcb-parts.csv", "fab/jlcpcb-places.csv"], "without_order_number": missing,
+        "jlcpcb": ["fab/jlcpcb-parts.csv", "fab/jlcpcb-places.csv"], "without_order_number": order.missing,
+        "turned": order.turned, "moved": order.moved, "look_at_the_turn": order.look,
         "look_at_the_datasheet": crate::parts::unchecked(project),
-        "note": "look at the turn of each part in the preview of the shop before you order"
+        "note": "look at the turn and the place of each part in the preview of the shop before you order, first at those in look_at_the_turn"
     }))
 }
 
@@ -130,40 +130,14 @@ fn own_bodies(board: &Node) -> std::collections::BTreeSet<String> {
     models.map(|m| m.arg(1).to_string()).filter(|m| m.starts_with("${KICAD10_3DMODEL_DIR}/")).collect()
 }
 
-/// The two files that JLCPCB wants for assembly. Gives the parts that have no order number.
-fn jlcpcb(project: &Project) -> Res<Vec<String>> {
+/// Writes the files that JLCPCB wants for assembly.
+fn jlcpcb(project: &Project) -> Res<shop::Files> {
     let sheets = project.each_sheet()?.iter().map(|q| q.load("kicad_sch")).collect::<Res<Vec<Node>>>()?;
-    let board = project.load("kicad_pcb")?;
-    let field = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    let mut groups: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
-    let mut places = String::from("Designator,Mid X,Mid Y,Layer,Rotation\n");
-    let mut missing = Vec::new();
-    for f in board.all("footprint") {
-        let reference = f.property("Reference");
-        let Some(part) = sheets.iter().flat_map(|q| q.all("symbol")).find(|s| s.property("Reference") == reference) else { continue };
-        if part.value("in_bom") == "no" || part.value("dnp") == "yes" {
-            continue;
-        }
-        let number = part.property("LCSC");
-        if number.is_empty() {
-            missing.push(reference.to_string());
-            continue;
-        }
-        let package = f.arg(1).rsplit(':').next().unwrap_or("").to_string();
-        groups.entry((number.into(), part.property("Value").into(), package)).or_default().push(reference.into());
-        let (x, y, angle) = f.at();
-        let side = if f.value("layer") == "B.Cu" { "bottom" } else { "top" };
-        places += &format!("{},{:.3}mm,{:.3}mm,{side},{}\n", field(reference), x, -y, angle.rem_euclid(360.0));
-    }
-    let mut parts = String::from("Comment,Designator,Footprint,LCSC Part #\n");
-    for ((number, value, package), mut refs) in groups {
-        refs.sort();
-        parts += &format!("{},{},{},{number}\n", field(&value), field(&refs.join(",")), field(&package));
-    }
-    for (name, text) in [("jlcpcb-parts.csv", parts), ("jlcpcb-places.csv", places)] {
+    let files = shop::files(&sheets, &project.load("kicad_pcb")?, crate::parts::drawing);
+    for (name, text) in [("jlcpcb-parts.csv", &files.parts), ("jlcpcb-places.csv", &files.places)] {
         std::fs::write(project.dir.join("fab").join(name), text).map_err(|e| e.to_string())?;
     }
-    Ok(missing)
+    Ok(files)
 }
 
 #[cfg(test)]

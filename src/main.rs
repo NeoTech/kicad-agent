@@ -22,6 +22,7 @@ mod search;
 mod sexpr;
 mod shapes;
 mod sheet;
+mod shop;
 mod symbol;
 mod update;
 mod verify;
@@ -29,7 +30,7 @@ mod verify;
 use geo::{P, p};
 use project::Project;
 use serde_json::{Map, Value, json};
-use std::io::Read;
+use std::io::{Read, Write};
 
 pub type Res<T> = Result<T, String>;
 
@@ -69,7 +70,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "footprint_make", about: "Draw a footprint from the numbers of a datasheet, with a 3D body when 'height' is given; it is parts:NAME", project: true, changes: true, fields: &[("name", "string", true, "Name"), ("numbers", "object", true, "Family and dimensions in mm; see footprint_families"), ("height", "number", false, "Height of the body, mm"), ("about", "string", false, "Description, with the page of the datasheet")] },
     Tool { name: "symbol_make", about: "Draw a schematic symbol from a pin list; it is parts:NAME", project: true, changes: true, fields: &[("name", "string", true, "Name"), ("pins", "objects", true, "[{\"number\", \"name\", \"type\"?, \"side\"?}, ...]"), ("letter", "string", false, "Reference letter, default U"), ("about", "string", false, "Description"), ("datasheet", "string", false, "Link")] },
     Tool { name: "sch_sheet", about: "Add a subsheet. Give its name as 'sheet' to the other sch calls. Nets between sheets: sch_connect with style global, or sch_power", project: true, changes: true, fields: &[("name", "string", true, "Such as motor1; also the name of its file"), ("paper", "string", false, "A4 (default), A3, A2")] },
-    Tool { name: "sch_add", about: "Add a part. Without 'at' it gets a free place", project: true, changes: true, fields: &[("part", "string", false, "LCSC number, such as C2040: brings symbol, footprint and order number"), ("symbol", "string", false, "LIBRARY:NAME; needed without 'part'"), ("ref", "string", false, "Default: the next free one"), ("value", "string", false, "Such as 330"), ("footprint", "string", false, "LIBRARY:NAME; its pads are compared with the pins"), ("at", "point", false, "[x, y] on the sheet in mm, Y down"), ("angle", "number", false, "0, 90, 180 or 270"), ("unit", "number", false, "For symbols with several units"), SHEET] },
+    Tool { name: "sch_add", about: "Add a part. Without 'at' it gets a free place", project: true, changes: true, fields: &[("part", "string", false, "LCSC number, such as C2040: brings symbol, footprint and order number"), ("symbol", "string", false, "LIBRARY:NAME; needed without 'part'"), ("ref", "string", false, "Default: the next free one"), ("value", "string", false, "Such as 330"), ("footprint", "string", false, "LIBRARY:NAME; its pads are compared with the pins"), ("at", "point", false, "[x, y] on the sheet in mm, Y down"), ("angle", "number", false, "0, 90, 180 or 270"), ("unit", "number", false, "For symbols with several units"), ("order", "string", false, "LCSC number for the order, when 'symbol' is given in place of 'part'"), SHEET] },
     Tool { name: "sch_connect", about: "Connect pins with a wire or labels. KiCad's netlist must then have exactly the wanted net, else nothing changes", project: true, changes: true, fields: &[("pins", "strings", true, "Such as [\"R1.2\", \"D1.A\"], by number or name"), ("net", "string", false, "Name for the net"), ("style", "string", false, "auto (default), wire, label, or global: a label that joins all sheets"), SHEET] },
     Tool { name: "sch_power", about: "Connect pins to a power net with power symbols", project: true, changes: true, fields: &[("net", "string", true, "Such as GND or +5V"), ("pins", "strings", true, "The pins"), ("source", "boolean", false, "true when the power comes in from outside at the first pin, such as a connector: adds a PWR_FLAG"), SHEET] },
     Tool { name: "sch_source", about: "Tell KiCad that a net with a label gets its power from outside, such as from a terminal", project: true, changes: true, fields: &[("net", "string", true, "Name of the net"), SHEET] },
@@ -321,12 +322,20 @@ fn sch_add(project: &Project, a: &Args) -> Res<Value> {
         angle: a.number("angle").unwrap_or(0.0),
         unit: a.number("unit").unwrap_or(1.0) as u32,
     };
+    let order = a.text("order").map(|o| parts::number(&o).map(|n| format!("C{n}"))).transpose()?;
     let Some(part) = a.text("part") else {
         if new.symbol.is_empty() {
             return Err("sch_add needs 'symbol' or 'part'".into());
         }
-        return sch::add(project, &new);
+        let out = sch::add(project, &new)?;
+        if let Some(order) = order {
+            sch::set(project, out["ref"].as_str().unwrap_or(""), &Map::from_iter([("LCSC".into(), json!(order))]))?;
+        }
+        return Ok(out);
     };
+    if order.is_some() {
+        return Err("'part' brings its own order number; give 'order' only with 'symbol'".into());
+    }
     let known = parts::records(project)[&part].clone();
     let record = if known.is_null() { parts::add(project, &part, &wish(a))? } else { known };
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
@@ -334,6 +343,14 @@ fn sch_add(project: &Project, a: &Args) -> Res<Value> {
         new.symbol = text(&record["symbol"]["id"]);
     }
     new.footprint = new.footprint.or(Some(text(&record["footprint"]["id"])));
+    // A part that came in before can still have a symbol that lacks pins.
+    let footprint = text(&json!(new.footprint));
+    let symbol = library::symbol(&new.symbol)?;
+    parts::without_pin(&new.symbol, &symbol, &library::footprint(&footprint)?)?;
+    let pins = library::pins(&symbol, 1);
+    if parts::reversed(&footprint, pins.iter().map(|q| (q.number.as_str(), q.name.as_str()))) {
+        return Err(format!("{} has not the cathode (or plus) on pin 1, as {footprint} has it on pad 1; run part_add with {part} again", new.symbol));
+    }
     new.value = new.value.or(Some(text(&record["mpn"])));
     let mut out = sch::add(project, &new)?;
     let mut fields = Map::new();
@@ -452,17 +469,24 @@ fn call(name: &str, input: Value) -> Res<Value> {
     if tool.changes { project.change(name, a.flag("dry_run"), work) } else { work() }
 }
 
+/// Prints a line. A reader that has enough, such as `head`, closes the pipe: that is no fault.
+fn say(line: impl std::fmt::Display) {
+    if writeln!(std::io::stdout(), "{line}").is_err() {
+        std::process::exit(0);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
-            println!("kicad-agent {}", env!("CARGO_PKG_VERSION"));
+            say(format!("kicad-agent {}", env!("CARGO_PKG_VERSION")));
             return;
         }
         None | Some("help" | "--help" | "-h") => {
-            println!("kicad-agent {}: KiCad 10 for agents\n\n  kicad-agent tools            all calls with their fields, as JSON\n  kicad-agent NAME '{{...}}'     run one call\n  kicad-agent NAME -           the same, JSON from standard input\n  kicad-agent self-update      install the newest release; --check only looks for one\n", env!("CARGO_PKG_VERSION"));
+            say(format!("kicad-agent {}: KiCad 10 for agents\n\n  kicad-agent tools            all calls with their fields, as JSON\n  kicad-agent NAME '{{...}}'     run one call\n  kicad-agent NAME -           the same, JSON from standard input\n  kicad-agent self-update      install the newest release; --check only looks for one\n", env!("CARGO_PKG_VERSION")));
             for t in TOOLS {
-                println!("  {:<17} {}", t.name, t.about);
+                say(format!("  {:<17} {}", t.name, t.about));
             }
             return;
         }
@@ -487,7 +511,7 @@ fn main() {
         Ok(v) => (json!({ "ok": true, "result": v }), 0),
         Err(e) => (json!({ "ok": false, "error": e }), 1),
     };
-    println!("{out}");
+    say(out);
     std::process::exit(code);
 }
 
@@ -502,5 +526,21 @@ mod tests {
         assert!(bad("sch_remove", json!({ "project": "x" })).contains("needs 'ref'"));
         assert!(bad("sch_add", json!({ "project": "x", "symbol": 3 })).contains("wrong kind"));
         assert!(bad("sch_read", json!({ "project": "x", "color": "red" })).contains("no field"));
+    }
+
+    #[test]
+    fn sch_add_takes_an_order_number_and_refuses_a_symbol_without_pins() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-sch-add");
+        std::fs::create_dir_all(dir.join("parts.pretty")).unwrap();
+        std::fs::write(dir.join("t.kicad_pro"), "{}").unwrap();
+        std::fs::write(dir.join("t.kicad_sch"), "(kicad_sch (version 20260306) (uuid \"0\") (lib_symbols))").unwrap();
+        let symbol = symbol::write(&symbol::About { name: "E", letter: "U", about: "", datasheet: "", footprint: "" }, &[]).unwrap();
+        library::put_symbol(&dir, symbol).unwrap();
+        let foot = sexpr::parse("(footprint \"f\" (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\")))").unwrap();
+        library::put_footprint(&dir, "f", foot).unwrap();
+        let add = |order: &str| call("sch_add", json!({ "project": dir, "symbol": "parts:E", "footprint": "parts:f", "order": order })).unwrap_err();
+        let e = add("C1");
+        assert!(e.contains("no pins"), "{e}");
+        assert!(add("R5").contains("LCSC number"));
     }
 }

@@ -427,6 +427,10 @@ pub fn add(project: &Project, new: &Add) -> Res<Value> {
         }
         None => symbol.property("Footprint").into(),
     };
+    // A symbol without pins is good for a mounting hole, not for a part with pads.
+    if (1..=library::units(&symbol)).all(|u| library::pins(&symbol, u).is_empty()) && !footprint.is_empty() {
+        crate::parts::without_pin(&new.symbol, &symbol, &library::footprint(&footprint)?)?;
+    }
     let at = match new.at {
         Some(q) => p(snap(q.x), snap(q.y)),
         None => free_place(&sheet, &all, &symbol, unit, angle)?,
