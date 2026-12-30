@@ -29,7 +29,7 @@ mod verify;
 use geo::{P, p};
 use project::Project;
 use serde_json::{Map, Value, json};
-use std::io::Read;
+use std::io::{Read, Write};
 
 pub type Res<T> = Result<T, String>;
 
@@ -456,14 +456,21 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
-            println!("kicad-agent {}", env!("CARGO_PKG_VERSION"));
+            say(format!("kicad-agent {}", env!("CARGO_PKG_VERSION")));
             return;
         }
         None | Some("help" | "--help" | "-h") => {
-            println!("kicad-agent {}: KiCad 10 for agents\n\n  kicad-agent tools            all calls with their fields, as JSON\n  kicad-agent NAME '{{...}}'     run one call\n  kicad-agent NAME -           the same, JSON from standard input\n  kicad-agent self-update      install the newest release; --check only looks for one\n", env!("CARGO_PKG_VERSION"));
+            say(format!("kicad-agent {}: KiCad 10 for agents\n\n  kicad-agent tools            all calls with their fields, as JSON\n  kicad-agent NAME '{{...}}'     run one call\n  kicad-agent NAME -           the same, JSON from standard input\n  kicad-agent self-update      install the newest release; --check only looks for one\n", env!("CARGO_PKG_VERSION")));
             for t in TOOLS {
-                println!("  {:<17} {}", t.name, t.about);
+                say(format!("  {:<17} {}", t.name, t.about));
             }
+/// Prints a line. A reader that has enough, such as `head`, closes the pipe: that is no fault.
+fn say(line: impl std::fmt::Display) {
+    if writeln!(std::io::stdout(), "{line}").is_err() {
+        std::process::exit(0);
+    }
+}
+
             return;
         }
         Some("self-update") => match args.get(1).map(String::as_str) {
@@ -487,7 +494,7 @@ fn main() {
         Ok(v) => (json!({ "ok": true, "result": v }), 0),
         Err(e) => (json!({ "ok": false, "error": e }), 1),
     };
-    println!("{out}");
+    say(out);
     std::process::exit(code);
 }
 
