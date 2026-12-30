@@ -22,6 +22,7 @@ mod search;
 mod sexpr;
 mod shapes;
 mod sheet;
+mod shop;
 mod symbol;
 mod update;
 mod verify;
@@ -321,8 +322,8 @@ fn sch_add(project: &Project, a: &Args) -> Res<Value> {
         angle: a.number("angle").unwrap_or(0.0),
         unit: a.number("unit").unwrap_or(1.0) as u32,
     };
-    let Some(part) = a.text("part") else {
     let order = a.text("order").map(|o| parts::number(&o).map(|n| format!("C{n}"))).transpose()?;
+    let Some(part) = a.text("part") else {
         if new.symbol.is_empty() {
             return Err("sch_add needs 'symbol' or 'part'".into());
         }
@@ -332,20 +333,20 @@ fn sch_add(project: &Project, a: &Args) -> Res<Value> {
         }
         return Ok(out);
     };
-    let known = parts::records(project)[&part].clone();
     if order.is_some() {
         return Err("'part' brings its own order number; give 'order' only with 'symbol'".into());
     }
+    let known = parts::records(project)[&part].clone();
     let record = if known.is_null() { parts::add(project, &part, &wish(a))? } else { known };
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
     if new.symbol.is_empty() {
         new.symbol = text(&record["symbol"]["id"]);
     }
     new.footprint = new.footprint.or(Some(text(&record["footprint"]["id"])));
-    new.value = new.value.or(Some(text(&record["mpn"])));
     // A part that came in before can still have a symbol that lacks pins.
     let footprint = text(&json!(new.footprint));
     parts::without_pin(&new.symbol, &library::symbol(&new.symbol)?, &library::footprint(&footprint)?)?;
+    new.value = new.value.or(Some(text(&record["mpn"])));
     let mut out = sch::add(project, &new)?;
     let mut fields = Map::new();
     for (name, value) in [("Datasheet", &record["datasheet"]), ("MPN", &record["mpn"]), ("Manufacturer", &record["manufacturer"]), ("LCSC", &record["part"])] {
@@ -463,7 +464,6 @@ fn call(name: &str, input: Value) -> Res<Value> {
     if tool.changes { project.change(name, a.flag("dry_run"), work) } else { work() }
 }
 
-fn main() {
 /// Prints a line. A reader that has enough, such as `head`, closes the pipe: that is no fault.
 fn say(line: impl std::fmt::Display) {
     if writeln!(std::io::stdout(), "{line}").is_err() {
@@ -471,6 +471,7 @@ fn say(line: impl std::fmt::Display) {
     }
 }
 
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
@@ -521,7 +522,6 @@ mod tests {
         assert!(bad("sch_add", json!({ "project": "x", "symbol": 3 })).contains("wrong kind"));
         assert!(bad("sch_read", json!({ "project": "x", "color": "red" })).contains("no field"));
     }
-}
 
     #[test]
     fn sch_add_takes_an_order_number_and_refuses_a_symbol_without_pins() {
@@ -538,3 +538,4 @@ mod tests {
         assert!(e.contains("no pins"), "{e}");
         assert!(add("R5").contains("LCSC number"));
     }
+}

@@ -188,7 +188,7 @@ fn live(part: &str) -> Option<Value> {
     Some(json!({ "stock": one["stock"], "price_usd": one["price"] }))
 }
 
-fn drawing(part: &str) -> Res<easyeda::Part> {
+pub fn drawing(part: &str) -> Res<easyeda::Part> {
     let n = number(part)?;
     let path = model::cache()?.join(format!("easyeda/C{n}.json"));
     if !path.is_file() {

@@ -1,5 +1,15 @@
 # Changes
 
+## Unreleased
+
+Better:
+
+- `export` writes `jlcpcb-places.csv` with the angle and the place as JLCPCB counts them: from its own drawing of each part, and on the back as seen from the back.
+  It tells how many parts it turned and moved, and names in `look_at_the_turn` those that a person has to look at. `places.csv` stays that of KiCad.
+- `part_add` and `sch_add` read all units of a part with several, such as a quad comparator. They refuse a symbol that has no pin for a pad.
+- `sch_add` with `symbol` takes `order`, the LCSC number.
+- Output into a closed pipe, such as `kicad-agent tools | head`, ends quietly.
+
 ## 0.4.1
 
 Better:

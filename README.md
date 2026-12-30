@@ -65,6 +65,12 @@ nothing changed.
 The usual order of a board: `part_search`, `part_add`, `sch_add`, `sch_connect`, `sch_check`, then `pcb_sync`, `pcb_outline`,
 `pcb_place`, `pcb_area`, `pcb_route`, `check`, `pictures`, `export`.
 
+`sch_add` takes a shop part as `part`, or a `symbol` of your choice with its `footprint` and, for the order, the LCSC number as `order`.
+
+`export` writes KiCad's own `fab/places.csv` and `fab/jlcpcb-places.csv`. JLCPCB counts the angle and the place of a part from its own drawing of it,
+so the second file is made from these drawings. Parts in `look_at_the_turn` had no drawing or one that does not fit: they keep the angle of KiCad.
+Look at all parts in the preview of the shop before you order.
+
 A large schematic goes on several sheets: make one with `sch_sheet`, and name it as `sheet` in the other `sch_` calls.
 Nets between sheets are power nets, or labels with `"style":"global"`.
 
