@@ -6,6 +6,7 @@ use crate::sexpr::Node;
 use crate::{Res, easyeda, library, model, net, symbol, verify};
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const DATABASE: &str = "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components.sqlite3";
@@ -164,7 +165,7 @@ pub fn search(query: &str, limit: usize, basic: bool) -> Res<Value> {
     Ok(json!({ "found": found, "not_asked": silent }))
 }
 
-fn number(part: &str) -> Res<i64> {
+pub fn number(part: &str) -> Res<i64> {
     part.trim().trim_start_matches(['C', 'c']).parse().map_err(|_| format!("'{part}' is no LCSC number, such as C2040"))
 }
 
@@ -291,7 +292,7 @@ fn candidates(symbol: Option<&Node>, mpn: &str, package: &str, category: &str, p
     };
     look(mpn.to_string());
     named_after(mpn).into_iter().for_each(&mut look);
-    let count = pads.iter().filter(|q| q.kind != Kind::Npth).map(|q| q.number.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+    let count = pads.iter().filter(|q| q.kind != Kind::Npth).map(|q| q.number.as_str()).collect::<BTreeSet<_>>().len();
     let p = pitch(pads);
     if count > 2 && p < 10.0 {
         let family: String = package.chars().take_while(char::is_ascii_alphabetic).collect();
@@ -492,7 +493,12 @@ pub fn add(project: &Project, part: &str, wish: &Wish) -> Res<Value> {
         }
         (None, None) => return Err("no footprint".into()),
     };
-    let pads: Vec<String> = library::footprint(&foot_id)?.all("pad").map(|q| q.arg(1).to_string()).collect();
+    let footprint = library::footprint(&foot_id)?;
+    let mechanical = without_pin(&symbol_id, &node, &footprint)?;
+    if !mechanical.is_empty() {
+        notes.push(format!("the mechanical pads {} have no pin in {symbol_id}: they are on no net", mechanical.join(", ")));
+    }
+    let pads: Vec<String> = footprint.all("pad").map(|q| q.arg(1).to_string()).collect();
     let without: Vec<&String> = mine.iter().map(|q| &q.0).filter(|n| !pads.contains(n)).collect();
     if !without.is_empty() {
         return Err(format!("{foot_id} has no pad for pin {without:?} of {symbol_id}"));
@@ -514,6 +520,23 @@ pub fn add(project: &Project, part: &str, wish: &Wish) -> Res<Value> {
     out["basic"] = info["basic"].clone();
     out["notes"] = json!(notes);
     Ok(out)
+}
+
+/// A shield or a mounting pad, by its number.
+fn mechanical(pad: &str) -> bool {
+    ["MP", "MH", "SH", "SHIELD"].contains(&pad.to_uppercase().trim_end_matches(|c: char| c.is_ascii_digit()))
+}
+
+/// Refuses a footprint with a pad that no pin of the symbol can reach. Gives the mechanical pads without a pin.
+pub fn without_pin(id: &str, symbol: &Node, footprint: &Node) -> Res<Vec<String>> {
+    let pins: BTreeSet<String> = names(symbol).into_iter().map(|q| q.0).collect();
+    let pads: BTreeSet<String> = foot::read(footprint).into_iter().filter(|q| q.kind != Kind::Npth && !q.number.is_empty()).map(|q| q.number).collect();
+    let (quiet, open): (Vec<String>, Vec<String>) = pads.into_iter().filter(|q| !pins.contains(q)).partition(|q| mechanical(q));
+    if open.is_empty() {
+        return Ok(quiet);
+    }
+    let what = if pins.is_empty() { "has no pins at all".to_string() } else { format!("has no pin for pad {}", open.join(", ")) };
+    Err(format!("{id} {what}, so the part cannot be wired; give a 'symbol' that fits the footprint, or draw one from the datasheet (symbol_make) and run part_add with it"))
 }
 
 /// Compares a part of the project with what was read in the datasheet, and writes the result down.
@@ -555,6 +578,22 @@ pub fn unchecked(project: &Project) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pad_without_a_pin_is_refused_unless_it_is_mechanical() {
+        let pins = symbol::from_json(&[json!({ "number": 1 }), json!({ "number": 2 })]).unwrap();
+        let two = symbol::write(&symbol::About { name: "X", letter: "U", about: "", datasheet: "", footprint: "" }, &pins).unwrap();
+        let empty = symbol::write(&symbol::About { name: "E", letter: "U", about: "", datasheet: "", footprint: "" }, &[]).unwrap();
+        let foot = |numbers: &[&str]| {
+            let pads: String = numbers.iter().map(|n| format!("(pad \"{n}\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\"))")).collect();
+            crate::sexpr::parse(&format!("(footprint \"f\" {pads})")).unwrap()
+        };
+        assert_eq!(without_pin("s", &two, &foot(&["1", "2", "SH1", "MP", ""])).unwrap(), ["MP", "SH1"]);
+        let e = without_pin("s", &two, &foot(&["1", "2", "3", "4"])).unwrap_err();
+        assert!(e.contains("pad 3, 4"), "{e}");
+        assert!(without_pin("s", &empty, &foot(&["1"])).unwrap_err().contains("no pins"));
+        assert_eq!(without_pin("s", &empty, &foot(&[""])), Ok(vec![]));
+    }
 
     #[test]
     fn words_and_prices() {

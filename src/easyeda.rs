@@ -104,13 +104,10 @@ fn pad(text: &str, zero: P) -> Res<Pad> {
     Ok(out)
 }
 
-/// `answer` is the reply of the library for one part.
-pub fn read(answer: &Value) -> Res<Part> {
-    let r = &answer["result"];
-    let title = r["title"].as_str().filter(|t| !t.is_empty()).ok_or("EasyEDA has no drawing of this part")?.to_string();
-    let para = &r["dataStr"]["head"]["c_para"];
+/// The pins of one unit, from the top left.
+fn unit_pins(unit: &Value) -> Res<Vec<Pin>> {
     let mut pins: Vec<(f64, f64, Pin)> = Vec::new();
-    for shape in r["dataStr"]["shape"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s| s.starts_with("P~")) {
+    for shape in unit["dataStr"]["shape"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s| s.starts_with("P~")) {
         let groups: Vec<Vec<&str>> = shape.split("^^").map(|g| g.split('~').collect()).collect();
         let head = groups.first().ok_or("pin without data")?;
         let text = |g: usize| groups.get(g).and_then(|g| g.get(4)).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
@@ -139,6 +136,20 @@ pub fn read(answer: &Value) -> Res<Part> {
     });
 
     let detail = &r["packageDetail"];
+    Ok(pins.into_iter().map(|q| q.2).collect())
+}
+
+/// `answer` is the reply of the library for one part.
+pub fn read(answer: &Value) -> Res<Part> {
+    let r = &answer["result"];
+    let title = r["title"].as_str().filter(|t| !t.is_empty()).ok_or("EasyEDA has no drawing of this part")?.to_string();
+    let para = &r["dataStr"]["head"]["c_para"];
+    // A symbol with several units, such as four comparators, has one drawing of pins for each unit.
+    let units = r["subparts"].as_array().filter(|u| !u.is_empty()).map_or_else(|| vec![r], |u| u.iter().collect());
+    let mut pins = Vec::new();
+    for unit in units {
+        pins.extend(unit_pins(unit)?);
+    }
     let data = &detail["dataStr"];
     let head = |k: &str| data["head"][k].as_f64().or_else(|| data["head"][k].as_str()?.parse().ok()).unwrap_or(0.0);
     let zero = p(head("x"), head("y"));
