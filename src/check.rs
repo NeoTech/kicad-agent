@@ -134,6 +134,9 @@ fn own_bodies(board: &Node) -> std::collections::BTreeSet<String> {
 fn jlcpcb(project: &Project) -> Res<shop::Files> {
     let sheets = project.each_sheet()?.iter().map(|q| q.load("kicad_sch")).collect::<Res<Vec<Node>>>()?;
     let files = shop::files(&sheets, &project.load("kicad_pcb")?, crate::parts::drawing);
+    if !files.wrong.is_empty() {
+        return Err(format!("the shop would put these in the wrong way round, no files for it were written: {}", files.wrong.join(", ")));
+    }
     for (name, text) in [("jlcpcb-parts.csv", &files.parts), ("jlcpcb-places.csv", &files.places)] {
         std::fs::write(project.dir.join("fab").join(name), text).map_err(|e| e.to_string())?;
     }

@@ -466,7 +466,7 @@ pub fn add(project: &Project, part: &str, wish: &Wish) -> Res<Value> {
     // A diode or a capacitor turned round looks the same by its pads: the names of its pins tell it.
     if let Some(id) = &foot_id {
         if reversed(id, borrowed(&mine)) {
-            let other = theirs.as_ref().filter(|_| symbol_from != "given").and_then(|d| renumbered(&d.pins).map(|q| (d, q)));
+            let other = theirs.as_ref().filter(|_| symbol_from != "given").and_then(|d| renumbered(&d.pins, !id.contains(":CP_")).map(|q| (d, q)));
             let Some((d, list)) = other else {
                 return Err(format!("{symbol_id} does not have its cathode (or plus) on pin 1, as {id} has it on pad 1; the part would be mounted the wrong way round: give a 'symbol' that fits"));
             };
@@ -569,6 +569,14 @@ pub fn ends<'a>(pins: impl Iterator<Item = (&'a str, &'a str)>) -> Option<[Strin
     pair(&["K", "C", "CATHODE"], &["A", "ANODE"]).or_else(|| pair(&["+"], &["-"]))
 }
 
+/// The cathode and the anode of a diode. Some drawings of the shop name them "-" and "+" (B5819W, C8598): there
+/// "-" is the cathode, while on a capacitor "+" is the pad that counts.
+pub fn diode_ends<'a>(pins: impl Iterator<Item = (&'a str, &'a str)>) -> Option<[String; 2]> {
+    let pins: Vec<(&str, &str)> = pins.collect();
+    let [a, b] = ends(pins.iter().copied())?;
+    Some(if pins.iter().any(|q| q.1 == "+") { [b, a] } else { [a, b] })
+}
+
 /// In KiCad's footprints of diodes, LEDs and polar capacitors pad 1 is the cathode or the plus. True when
 /// these pins of such a footprint have it the other way round.
 pub fn reversed<'a>(footprint: &str, pins: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
@@ -577,8 +585,9 @@ pub fn reversed<'a>(footprint: &str, pins: impl Iterator<Item = (&'a str, &'a st
 }
 
 /// The shop's pins with the numbers of such a footprint.
-fn renumbered(pins: &[symbol::Pin]) -> Option<Vec<symbol::Pin>> {
-    let ends = ends(pins.iter().map(|q| (q.number.as_str(), q.name.as_str())))?;
+fn renumbered(pins: &[symbol::Pin], diode: bool) -> Option<Vec<symbol::Pin>> {
+    let named = pins.iter().map(|q| (q.number.as_str(), q.name.as_str()));
+    let ends = if diode { diode_ends(named) } else { ends(named) }?;
     let number = |old: &str| if old == ends[0] { "1" } else { "2" };
     Some(pins.iter().map(|q| symbol::Pin { number: number(&q.number).into(), ..q.clone() }).collect())
 }
@@ -649,7 +658,7 @@ mod tests {
         // The shop's own footprint has no such rule.
         assert!(!tell(&anode_first, "parts:LED-SMD_L1.6-W0.8"));
         assert!(tell(&led(["-", "+"]), "Capacitor_SMD:CP_Elec_6.3x7.7") && !tell(&led(["~", "~"]), "Diode_SMD:D_SMA"));
-        let new = renumbered(&anode_first).unwrap();
+        let new = renumbered(&anode_first, true).unwrap();
         assert_eq!(new.iter().map(|q| (q.number.as_str(), q.name.as_str())).collect::<Vec<_>>(), [("2", "A"), ("1", "K")]);
         assert!(!tell(&new, "LED_SMD:LED_0603_1608Metric"));
     }
