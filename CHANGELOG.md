@@ -1,6 +1,6 @@
 # Changes
 
-## Next
+## 0.5.1
 
 Repaired:
 
