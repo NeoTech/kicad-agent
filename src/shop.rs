@@ -8,7 +8,7 @@ use crate::Res;
 use crate::easyeda;
 use crate::foot::{self, Kind, Pad};
 use crate::geo::{P, Rect, p};
-use crate::parts::{ends, reversed};
+use crate::parts::{diode_ends, ends, reversed};
 use crate::sexpr::Node;
 use std::collections::BTreeMap;
 
@@ -22,6 +22,8 @@ pub struct Files {
     pub moved: usize,
     /// Parts whose turn a person has to look at, with the reason.
     pub look: Vec<String>,
+    /// Polar parts that would be put in the wrong way round: no export.
+    pub wrong: Vec<String>,
 }
 
 /// The number of pads and the box of the copper, for each pad number.
@@ -70,10 +72,18 @@ fn lay(own: &[Pad], drawing: &[Pad], origin: P, either_way: bool) -> Option<(f64
     Some((turn, middle(&a) + (origin - middle(&b)).rot(turn)))
 }
 
+/// A diode or LED, by its footprint or its reference.
+fn diode(footprint: &str, reference: &str) -> bool {
+    let letters = reference.trim_end_matches(|c: char| c.is_ascii_digit());
+    ["D_", "LED_", "LED-"].iter().any(|s| footprint.starts_with(s)) || ["D", "LED", "ZD"].contains(&letters)
+}
+
 struct Place {
     at: P,
     angle: f64,
     doubt: Option<String>,
+    /// The shop would put the part in with its two ends swapped.
+    wrong: bool,
 }
 
 /// Where and how the shop has to put one part of the board.
@@ -100,7 +110,7 @@ fn place(footprint: &Node, symbol: &Node, drawing: Result<&easyeda::Part, &Strin
         && ["R", "C", "L", "F", "FB"].contains(&reference.trim_end_matches(|c: char| c.is_ascii_digit()))
         && !symbol.value("lib_id").contains("Polarized")
         && !["CP_", "CAP-SMD_BD", "Tantalum", "Elec"].iter().any(|s| name.contains(s));
-    let mut out = Place { at: p(x, y), angle: (if back { 180.0 - angle } else { angle }).rem_euclid(360.0), doubt: None };
+    let mut out = Place { at: p(x, y), angle: (if back { 180.0 - angle } else { angle }).rem_euclid(360.0), doubt: None, wrong: false };
     let centred = (middle(&numbers).len()) < 0.1;
     let drawing = match drawing {
         Ok(d) => d,
@@ -109,7 +119,8 @@ fn place(footprint: &Node, symbol: &Node, drawing: Result<&easyeda::Part, &Strin
             return out;
         }
     };
-    let theirs = ends(drawing.pins.iter().map(|q| (q.number.as_str(), q.name.as_str())));
+    let pins = drawing.pins.iter().map(|q| (q.number.as_str(), q.name.as_str()));
+    let theirs = if diode(name, reference) { diode_ends(pins) } else { ends(pins) };
     let mut pads = drawing.foot.pads.clone();
     // Polar parts are matched by the names of the pins: the drawing can number them the other way round.
     // In the footprints of KiCad the cathode (or plus) is pad 1.
@@ -123,6 +134,12 @@ fn place(footprint: &Node, symbol: &Node, drawing: Result<&easyeda::Part, &Strin
     }
     match lay(&own, &pads, drawing.origin, either_way) {
         Some((turn, origin)) => {
+            // Looked at once more without the numbers: the pad that the shop calls the cathode (or plus) has to lie at ours.
+            if let (Some(theirs), Some(mine)) = (&theirs, named.as_ref()) {
+                let first = drawing.foot.pads.iter().find(|q| q.number == theirs[0]).map(|q| origin + (q.at - drawing.origin).rot(turn));
+                let far = |n: &String| first.and_then(|f| numbers.get(n.as_str()).map(|b| (b.1.centre() - f).len()));
+                out.wrong = far(&mine[0]).zip(far(&mine[1])).is_some_and(|(right, other)| right > other);
+            }
             out.at = p(x, y) + mirror(origin).rot(angle);
             out.angle = (out.angle + turn).rem_euclid(360.0);
             if named.is_some() && theirs.is_none() && !id.starts_with("parts:") {
@@ -143,7 +160,7 @@ pub fn files(sheets: &[Node], board: &Node, drawing: impl Fn(&str) -> Res<easyed
     let field = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let mut groups: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
     let mut drawings: BTreeMap<&str, Res<easyeda::Part>> = BTreeMap::new();
-    let mut out = Files { parts: String::new(), places: String::from("Designator,Mid X,Mid Y,Layer,Rotation\n"), missing: Vec::new(), turned: 0, moved: 0, look: Vec::new() };
+    let mut out = Files { parts: String::new(), places: String::from("Designator,Mid X,Mid Y,Layer,Rotation\n"), missing: Vec::new(), turned: 0, moved: 0, look: Vec::new(), wrong: Vec::new() };
     for f in board.all("footprint") {
         let reference = f.property("Reference");
         let Some(part) = sheets.iter().flat_map(|q| q.all("symbol")).find(|s| s.property("Reference") == reference) else { continue };
@@ -162,6 +179,9 @@ pub fn files(sheets: &[Node], board: &Node, drawing: impl Fn(&str) -> Res<easyed
         let (x, y, angle) = f.at();
         out.turned += usize::from((put.angle - angle.rem_euclid(360.0)).abs() > 1e-6);
         out.moved += usize::from((put.at - p(x, y)).len() > 0.1);
+        if put.wrong {
+            out.wrong.push(format!("{reference} ({number})"));
+        }
         out.look.extend(put.doubt.map(|why| format!("{reference} ({number}): {why}")));
         let side = if f.value("layer") == "B.Cu" { "bottom" } else { "top" };
         out.places += &format!("{},{:.3}mm,{:.3}mm,{side},{}\n", field(reference), put.at.x, -put.at.y, put.angle);
@@ -248,6 +268,11 @@ mod tests {
         // The drawing calls the anode pad 1 and puts it on the left.
         let d = drawing(&[("1", -1.0, 0.0), ("2", 1.0, 0.0)], &["A", "K"], p(0.0, 0.0));
         assert_eq!(put(&footprint("D1", "0 0 0", "F.Cu", &own), &d).2, 180.0);
+        // "-" and "+" are the cathode and the anode of a diode, not the minus and the plus of a capacitor (C8598).
+        let d = drawing(&[("1", -1.0, 0.0), ("2", 1.0, 0.0)], &["-", "+"], p(0.0, 0.0));
+        assert_eq!(put(&footprint("D1", "0 0 0", "F.Cu", &own), &d).2, 0.0);
+        let plus = [("1", -1.0, 0.0, "+_1"), ("2", 1.0, 0.0, "-_2")];
+        assert_eq!(put(&footprint("C1", "0 0 0", "F.Cu", &plus), &d).2, 180.0);
         // Without names in the drawing the numbers count, and a person looks.
         let d = drawing(&[("1", -1.0, 0.0), ("2", 1.0, 0.0)], &["1", "2"], p(0.0, 0.0));
         assert_eq!(put(&footprint("D1", "0 0 0", "F.Cu", &own), &d), (0.0, 0.0, 0.0, true));

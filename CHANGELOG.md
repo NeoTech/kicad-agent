@@ -1,5 +1,16 @@
 # Changes
 
+## 0.5.1
+
+Repaired:
+
+- `export` turned a diode by 180 degrees when the shop's drawing names its pins "-" and "+" (B5819W, C8598): it took "+" for the pad that counts, as on a capacitor.
+  `part_add` numbers the pins of such a diode right too.
+
+Better:
+
+- `export` looks once more where the cathode (or plus) of each polar part comes to lie in the shop's drawing, and refuses to write the files when it is the wrong end.
+
 ## 0.5.0
 
 Better:
